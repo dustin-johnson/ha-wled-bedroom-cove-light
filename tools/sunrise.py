@@ -18,16 +18,28 @@ import types
 
 import aiohttp
 
-PKG = pathlib.Path(__file__).resolve().parents[1] / "custom_components" / "wled_sunrise"
+PKG = (
+    pathlib.Path(__file__).resolve().parents[1]
+    / "custom_components"
+    / "wled_smooth_light"
+)
 _pkg = types.ModuleType(
-    "wled_sunrise"
+    "wled_smooth_light"
 )  # the modules, without the Home Assistant __init__
 _pkg.__path__ = [str(PKG)]
-sys.modules.setdefault("wled_sunrise", _pkg)
+sys.modules.setdefault("wled_smooth_light", _pkg)
 
-from wled_sunrise.model import Params, Renderer, Segment, estimate_lux  # noqa: E402
-from wled_sunrise.player import Outcome, Playback, RunSpec  # noqa: E402
-from wled_sunrise.wled import BLOCKING, WledClient, WledError, gamma_table, probe  # noqa: E402
+from wled_smooth_light.picture import Segment, estimate_lux  # noqa: E402
+from wled_smooth_light.player import Outcome, Player, RunSpec  # noqa: E402
+from wled_smooth_light.sunrise import Params, Renderer  # noqa: E402
+from wled_smooth_light.wled import (  # noqa: E402
+    BLOCKING,
+    Strip,
+    WledClient,
+    WledError,
+    gamma_table,
+    probe,
+)
 
 
 def params_from(a: argparse.Namespace) -> Params:
@@ -134,6 +146,7 @@ async def cmd_stream(a: argparse.Namespace, client: WledClient) -> int:
         return 1
     renderer: Renderer | None = None
     marks: set[int] = set()
+    ended: list[Outcome] = []
 
     def animate(segments: list[Segment]) -> Renderer:
         nonlocal renderer
@@ -148,29 +161,33 @@ async def cmd_stream(a: argparse.Namespace, client: WledClient) -> int:
                 flush=True,
             )
 
-    run = Playback(
-        client,
-        animate,
-        RunSpec(
-            duration_s=a.duration,
-            start_progress=a.p0,
-            speed=a.speed,
-            fps=a.fps,
-            hold_s=a.hold,
-        ),
-        gamma=gamma_table(cfg),
-        on_progress=progress,
-    )
     try:
-        outcome = await run.run()
+        player = Player(
+            client,
+            Strip(await client.state(), gamma_table(cfg)),
+            weights=prm.weights,
+            on_progress=progress,
+            on_end=ended.append,
+        )
+        player.play(
+            animate,
+            RunSpec(
+                duration_s=a.duration,
+                start_progress=a.p0,
+                speed=a.speed,
+                fps=a.fps,
+                hold_s=a.hold,
+            ),
+        )
+        await player.run()
     except WledError as err:
         print(f"{time.strftime('%H:%M:%S')} error: {err}")
         return 1
     except asyncio.CancelledError:
         print(f"{time.strftime('%H:%M:%S')} stopped")
         raise
-    print(f"{time.strftime('%H:%M:%S')} {outcome}")
-    return 0 if outcome is Outcome.COMPLETED else 1
+    print(f"{time.strftime('%H:%M:%S')} {ended[-1]}")
+    return 0 if ended == [Outcome.COMPLETED] else 1
 
 
 async def cmd_lux(a: argparse.Namespace, client: WledClient) -> int:

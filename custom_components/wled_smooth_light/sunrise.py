@@ -1,4 +1,4 @@
-"""Sunrise model: per-pixel, per-channel targets and their 8-bit quantization.
+"""Sunrise pictures: per-pixel, per-channel targets and their 8-bit quantization.
 
 Pure Python with no dependencies, so the CLI in tools/ and the tests run it without Home Assistant.
 """
@@ -7,14 +7,12 @@ from dataclasses import dataclass
 import itertools
 import math
 
-type Rgbw = tuple[float, float, float, float]
+from .picture import DEFAULT_LUX, Rgbw, Segment
+
 type Keyframes = tuple[tuple[float, Rgbw], ...]
 
 R2_A1 = 0.7548776662466927  # R2 low-discrepancy sequence
 R2_A2 = 0.5698402909980532
-
-# Pillow lux with one channel at 255 on the author's valance; options override it per install.
-DEFAULT_LUX = (78.0, 61.0, 26.0, 97.0)
 
 # Sun elevation -> drive ratio per channel (R, G, B, W), not luminance share. Linear between stops.
 KEYFRAME_SETS: dict[str, Keyframes] = {
@@ -55,14 +53,6 @@ class Params:
     palette: str = "v2"
     dither: str = "sweep4"  # r2 | sweep2 | sweep4
     lut_size: int = 1024
-
-
-@dataclass(frozen=True)
-class Segment:
-    """A run of pixels treated as one strip."""
-
-    start: int
-    length: int
 
 
 def ease_out(p: float, a: float) -> float:
@@ -167,13 +157,6 @@ class Renderer:
         self.size = max(s.start + s.length for s in self.segments)
         self.lut = build_lut(prm)
         self.peak_code = max(0, min(255, round(255 * prm.peak)))
-        code = self.peak_code
-        self.final_color = (
-            code,
-            code,
-            code,
-            code,
-        )  # what frame(1.0) shows on every pixel
         self.lag = []
         for seg in self.segments:
             n = seg.length
@@ -204,13 +187,3 @@ class Renderer:
                     out[k] = min(v, 255)
                     k += 1
         return bytes(out)
-
-
-def estimate_lux(frame: bytes, weights: Rgbw = DEFAULT_LUX) -> float:
-    """Pillow lux if every pixel contributes an equal share of the measured full-strip lux."""
-    n = len(frame) // 4
-    return (
-        sum(sum(frame[ch::4]) / 255.0 * weights[ch] / n for ch in range(4))
-        if n
-        else 0.0
-    )

@@ -1,11 +1,12 @@
 """Tests for the WLED client and device checks."""
 
 import asyncio
+from unittest.mock import patch
 
 import aiohttp
 import pytest
 
-from custom_components.wled_sunrise.wled import (
+from custom_components.wled_smooth_light.wled import (
     Problem,
     WledClient,
     WledError,
@@ -49,6 +50,11 @@ async def test_unreachable(socket_enabled: None) -> None:
     async with aiohttp.ClientSession() as session:
         with pytest.raises(WledError):
             await WledClient(session, "127.0.0.1", http_port=9, timeout=0.5).info()
+        no_route = patch.object(
+            asyncio.get_running_loop(), "create_datagram_endpoint", side_effect=OSError
+        )
+        with no_route, pytest.raises(WledError):
+            await WledClient(session, "127.0.0.1").open_stream()
 
 
 def test_gamma() -> None:

@@ -1,0 +1,112 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "WLED Smooth Light",
+        "description": "Pick a light from the WLED integration. The strip must be RGBW.",
+        "data": {
+          "wled_entry": "WLED device"
+        },
+        "data_description": {
+          "wled_entry": "The address follows the WLED integration, so the device needs no fixed IP."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not reach the WLED device.",
+      "no_white": "This light has no white channel. WLED Smooth Light drives RGBW strips.",
+      "realtime_off": "Turn on Receive UDP realtime in WLED's Config → Sync Interfaces, then try again."
+    },
+    "abort": {
+      "all_configured": "Every light in the WLED integration is already set up.",
+      "already_configured": "This WLED device is already set up.",
+      "no_wled": "Set up the light in the WLED integration first."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "sections": {
+          "calibration": {
+            "name": "Brightness calibration",
+            "description": "Lux measured where you sleep with only one channel of the whole strip at full. Only the ratios matter; they keep brightness even while the color shifts.",
+            "data": {
+              "lux_red": "Red",
+              "lux_green": "Green",
+              "lux_blue": "Blue",
+              "lux_white": "White"
+            }
+          }
+        }
+      }
+    }
+  },
+  "device": {
+    "light": { "name": "{name} Light" }
+  },
+  "entity": {
+    "button": {
+      "sunrise_preview": { "name": "Sunrise preview" }
+    },
+    "number": {
+      "maximum_brightness": { "name": "Maximum brightness" },
+      "turn_on_brightness": { "name": "Turn-on brightness" },
+      "sunrise_duration": { "name": "Sunrise duration" },
+      "sunrise_peak": { "name": "Sunrise peak brightness" }
+    },
+    "sensor": {
+      "sunrise_progress": { "name": "Sunrise progress" },
+      "last_sunrise": {
+        "name": "Last sunrise",
+        "state": {
+          "completed": "Completed",
+          "stopped": "Stopped",
+          "interrupted": "Interrupted",
+          "error": "Error"
+        }
+      }
+    },
+    "switch": {
+      "sunrise": { "name": "Sunrise" }
+    }
+  },
+  "issues": {
+    "stream_blocked": {
+      "title": "{name} isn't receiving the light data",
+      "description": "Home Assistant reaches the WLED device at {host} over HTTP, but the light data never arrives. It travels separately, as DDP on UDP port 4048. Without it, sunrises don't show and fades are skipped. Allow UDP 4048 from Home Assistant to the device in your firewall, then press Sunrise preview. This clears after the next sunrise that gets through."
+    },
+    "realtime_off": {
+      "title": "{name} can't receive the light data",
+      "description": "Receive UDP realtime is off in WLED's Config → Sync Interfaces, so sunrises can't start and fades are skipped. Turn it on. This clears the next time a sunrise starts."
+    },
+    "gamma_applied": {
+      "title": "{name} applies gamma to the light data",
+      "description": "WLED applies gamma correction to realtime data, so sunrises and fades step visibly while they're dim. In WLED's Config → Sync Interfaces → Realtime, turn on Skip gamma correction. This clears the next time a sunrise starts."
+    },
+    "main_segment_only": {
+      "title": "{name} shows the light data on one segment",
+      "description": "Use main segment only is on in WLED's Config → Sync Interfaces → Realtime, so only the main segment shows sunrises and fades. Turn it off. This clears the next time a sunrise starts."
+    },
+    "auto_white": {
+      "title": "{name} overwrites the white channel",
+      "description": "An auto-white mode in WLED's Config → LED Preferences replaces the white channel, so the end of a sunrise looks too white or cold. Set Auto-calculate white channel from RGB to None. This clears the next time a sunrise starts."
+    }
+  },
+  "exceptions": {
+    "already_running": { "message": "A sunrise is already running on this light." },
+    "cannot_connect": { "message": "Could not reach the WLED device at {host}." },
+    "no_white": { "message": "This light has no white channel. WLED Smooth Light drives RGBW strips." },
+    "realtime_off": { "message": "Receive UDP realtime is off in WLED's Config → Sync Interfaces." },
+    "wled_missing": { "message": "This light isn't in the WLED integration. Add it there, then reload WLED Smooth Light." }
+  },
+  "services": {
+    "start_sunrise": {
+      "name": "Start sunrise",
+      "description": "Starts a sunrise now. The light stays at the final color when it ends. Turn the sunrise switch off to stop it and fade back to what the light showed before.",
+      "fields": {
+        "duration": { "name": "Duration", "description": "Minutes. Defaults to the light's Sunrise duration." },
+        "peak": { "name": "Peak brightness", "description": "Percent. Defaults to the light's Sunrise peak brightness." }
+      }
+    }
+  }
+}

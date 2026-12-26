@@ -1,20 +1,41 @@
-# WLED Sunrise
+# WLED Smooth Light
 
-A Home Assistant integration that plays a slow, flicker-free sunrise on a WLED **RGBW** strip. It runs on stock
-WLED firmware: Home Assistant renders each frame and streams it to the controller over DDP (WLED's UDP realtime
-input). Nothing is flashed or compiled.
+A Home Assistant integration that turns a WLED **RGBW** strip into one warm white light that fades smoothly,
+whatever controls it, and plays a slow, flicker-free sunrise on it. It runs on stock WLED firmware: Home Assistant
+draws each frame and streams it to the controller over DDP (WLED's UDP realtime input). Nothing is flashed or
+compiled.
 
-It doesn't decide *when*. Start a sunrise from an automation; [an example timed to an Android alarm](#timing-it-to-an-android-alarm)
-is below.
+It doesn't decide *when* the sun rises. Start a sunrise from an automation, such as
+[this one timed to an Android alarm](#timing-it-to-an-android-alarm).
 
-## Why not WLED's own Sunrise effect
+## The light
+
+WLED fades brightness in equal steps of light. To the eye almost all of that happens at once, so a dim light
+seems to jump to bright. It can't turn a running fade around either, or change where it leads without a jump. So
+this integration draws every fade itself:
+
+- **It takes a brightness, on or off, and nothing else.** A dashboard, a remote, a knob and a voice assistant all
+  get the same fade.
+- **On and off spread from the middle** of each segment to its ends.
+- **Brightness glides evenly to the eye**, and by itself: what's lit already goes to a new brightness while the
+  rest still spreads.
+- **A new command takes over from whatever shows at that moment**, however quickly they come.
+- **During or after a sunrise**, a brightness fades to warm white at that brightness. Just turning the light on
+  keeps the brightness the sunrise has reached.
+
+When a fade is done, WLED shows the result as an ordinary solid color. WLED's own effects keep their colors when
+the brightness changes. WLED fades those, since only it knows what they look like.
+
+## The sunrise
+
+### Why not WLED's own Sunrise effect
 
 - Color and brightness are coupled. Its brightness comes from WLED's global brightness, so it can't be
   shaped alongside the color.
 - It ignores the white channel.
 - At the dim start, one 8-bit step of the whole strip is a visible jump: going from code 3 to 4 is +33%.
 
-## How this one stays smooth
+### How this one stays smooth
 
 - **Every pixel and every channel has its own target**, stored as a float and quantized separately. Within each
   8-bit step, pixels cross one at a time, from the center outward. Parallel strips and the two halves of each
@@ -46,52 +67,56 @@ is below.
 ## Install
 
 **HACS (Marketplace).** Open the three-dot menu → *Custom repositories*, add
-`https://github.com/dustin-johnson/ha-wled-sunrise` with type *Integration*, then download **WLED Sunrise** and
-restart Home Assistant.
+`https://github.com/dustin-johnson/ha-wled-smooth-light` with type *Integration*, then download **WLED Smooth
+Light**. Restart Home Assistant if it asks you to.
 
-**Manual.** Copy `custom_components/wled_sunrise` into your `config/custom_components/` and restart.
+**Manual.** Copy `custom_components/wled_smooth_light` into your `config/custom_components/` and restart.
 
-Then go to **Settings → Devices & services → Add integration → WLED Sunrise** and pick the light. The integration
-reads the controller's settings and refuses a light without a white channel or with realtime input off. Any other
-setting that would distort the sunrise becomes a repair. Settings are checked again whenever a sunrise starts, so
+Then go to **Settings → Devices & services → Add integration → WLED Smooth Light** and pick the light. The
+integration reads the controller's settings and refuses a light without a white channel or with realtime input
+off. Any other setting that would distort what it draws becomes a repair. Settings are checked again whenever a sunrise starts, so
 a repair clears once it's fixed in WLED.
 
 ## Entities
 
-Each light gets a device named after it, such as *Bedroom Sunrise*, with these entities:
+Each light gets a device named after it, such as *Bedroom Light*, with these entities:
 
 | Entity | |
 | --- | --- |
-| *Bedroom Sunrise* (switch) | On while a sunrise is running. Turn on to start one now; turn off to stop it and put the light back as it was. |
-| **Preview** (button) | The whole sunrise in one minute, a five-second hold, then the light is restored. Use it to check that the setup works. |
-| **Duration** (number) | Minutes, 1–60. Default 15. Used by the switch, and by the action when it's given no duration. |
-| **Peak brightness** (number) | Percent of full drive at the end, 1–100. Default 80. |
-| **Progress** (sensor) | Percent while running. |
-| **Last outcome** (diagnostic sensor) | How the last sunrise ended: completed, stopped, interrupted or error. Errors are logged. |
+| *Bedroom Light* (light) | [Warm white](#the-light): on, off or a brightness. During a sunrise it shows the brightness of warm white that would be as bright. |
+| **Maximum brightness** (number) | Percent of full drive when the light is at 100%, 10–100. Default 100. |
+| **Turn-on brightness** (number) | Brightness of the light when it's turned on without one, 1–100%. Default 100. |
+| **Sunrise** (switch) | On while a sunrise is running. Turn on to start one now; turn off to stop it and fade back to what the light showed before. |
+| **Sunrise preview** (button) | The whole sunrise in one minute, a five-second hold, then the light fades back. Use it to check that the setup works. |
+| **Sunrise duration** (number) | Minutes, 1–60. Default 15. Used by the switch, and by the action when it's given no duration. |
+| **Sunrise peak brightness** (number) | Percent of full drive at the end of a sunrise, 1–100. Default 80. |
+| **Sunrise progress** (sensor) | Percent while running. |
+| **Last sunrise** (diagnostic sensor) | How the last sunrise ended: completed, stopped, interrupted or error. Errors are logged. |
 
 The settings are restored after a restart. A sunrise that's running when Home Assistant stops is stopped, and
 the light is put back as it was.
 
+A sunrise starts in the dark. If the light is on, it fades out first.
+
 ### How a sunrise ends
 
-- **Completed:** the light stays at the final color as an ordinary WLED solid color. Turn it off however you
-  normally would.
-- **Stopped** with the switch: the light goes back to its state before the sunrise.
-- **Interrupted:** a change to the light from anywhere else (the WLED app, Home Assistant, a button) ends the
-  sunrise, and your change stays.
+- **Completed:** the light stays at the final color as an ordinary WLED solid color.
+- **Stopped** with the switch: the light fades back to what it showed before the sunrise.
+- **Interrupted:** the light was turned on, off or to another brightness and fades there, or the WLED app or
+  anything else changed it, and that change stays.
 
 ## Actions
 
 ```yaml
-action: wled_sunrise.start
+action: wled_smooth_light.start_sunrise
 target:
-  entity_id: switch.bedroom_sunrise
+  entity_id: switch.bedroom_light_sunrise
 data:
-  duration: 20   # minutes; optional, defaults to the Duration entity
+  duration: 20   # minutes; optional, defaults to the Sunrise duration entity
   peak: 80       # percent; optional
 ```
 
-To stop a sunrise and restore the light, turn the switch off.
+To stop a sunrise and fade back, turn the switch off.
 
 ## Timing it to an Android alarm
 
@@ -149,12 +174,12 @@ conditions:
     entity_id: person.you
     state: home
   - condition: state
-    entity_id: light.bedroom
+    entity_id: light.bedroom_light
     state: "off"
 actions:
-  - action: wled_sunrise.start
+  - action: wled_smooth_light.start_sunrise
     target:
-      entity_id: switch.bedroom_sunrise
+      entity_id: switch.bedroom_light_sunrise
     data:
       duration: 15
 ```
@@ -181,17 +206,27 @@ stops it and restores the light. It needs Python 3.14 and `pip install aiohttp`.
 
 | Symptom | Likely cause |
 | --- | --- |
-| Preview turns the light off for a few seconds, then puts it back, and a repair appears | UDP 4048 from Home Assistant to the controller is blocked. Allow it in your firewall. HTTP getting through doesn't mean UDP does. |
+| Sunrise preview turns the light off for a few seconds, then puts it back, and a repair appears | UDP 4048 from Home Assistant to the controller is blocked. Allow it in your firewall. HTTP getting through doesn't mean UDP does. |
 | The end of the sunrise looks too white or too cold | Auto-white is on in LED Preferences. A repair says so. |
 | The start steps visibly | *Skip gamma correction* is off in Sync Interfaces. A repair says so. |
-| The sunrise stops after a few seconds | Something else changed the light, such as an automation, or another realtime source took over. *Last outcome* shows *interrupted*. |
-| WLED Sunrise fails to load | The light isn't in the WLED integration. Add it there, then reload WLED Sunrise. It finds the light by MAC address, so re-adding the WLED entry is fine. |
-| WLED Sunrise keeps retrying setup | The controller is unreachable. It loads once the controller answers. |
+| The sunrise stops after a few seconds | Something else changed the light, such as an automation, or another realtime source took over. *Last sunrise* shows *interrupted*. |
+| WLED Smooth Light fails to load | The light isn't in the WLED integration. Add it there, then reload WLED Smooth Light. It finds the light by MAC address, so re-adding the WLED entry is fine. |
+| WLED Smooth Light keeps retrying setup | The controller is unreachable. It loads once the controller answers. |
 
 The integration's diagnostics download includes the settings, the last error and what the controller reports
 about itself.
 
 ## Development
+
+Under `custom_components/wled_smooth_light/`, each part has one job:
+
+| File | |
+| --- | --- |
+| `fade.py`, `sunrise.py` | Only make pictures, from numbers. They don't know of each other, WLED or Home Assistant. |
+| `picture.py` | What a picture is, and how bright it looks. |
+| `player.py` | The one owner of the strip while something moves on it: takes it over as it is, plays pictures, and leaves WLED with the result. |
+| `wled.py` | WLED's JSON API and realtime input. |
+| `coordinator.py` | What the light was asked for and what it shows, for the entities. |
 
 ```sh
 pip install -r requirements_test.txt

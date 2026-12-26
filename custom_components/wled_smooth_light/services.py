@@ -1,4 +1,4 @@
-"""The start action, targeting a sunrise switch."""
+"""The action that starts a sunrise, targeting a sunrise switch."""
 
 import probatio
 
@@ -14,11 +14,11 @@ ATTR_PEAK = "peak"
 
 @callback
 def async_setup_services(hass: HomeAssistant) -> None:
-    """Register wled_sunrise.start."""
+    """Register wled_smooth_light.start_sunrise."""
     service.async_register_platform_entity_service(
         hass,
         DOMAIN,
-        "start",
+        "start_sunrise",
         entity_domain=SWITCH_DOMAIN,
         schema={
             probatio.Optional(ATTR_DURATION): probatio.All(

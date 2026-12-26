@@ -1,4 +1,4 @@
-"""Config and options flows for WLED Sunrise."""
+"""Config and options flows for WLED Smooth Light."""
 
 from typing import Any, override
 
@@ -48,22 +48,20 @@ def _light_name(hass: HomeAssistant, wled: ConfigEntry) -> str:
     return wled.title
 
 
-class WledSunriseConfigFlow(ConfigFlow, domain=DOMAIN):
+class SmoothLightConfigFlow(ConfigFlow, domain=DOMAIN):
     """Pick a light from the WLED integration."""
-
-    VERSION = 2
 
     @staticmethod
     @callback
     @override
-    def async_get_options_flow(config_entry: ConfigEntry) -> WledSunriseOptionsFlow:
-        return WledSunriseOptionsFlow()
+    def async_get_options_flow(config_entry: ConfigEntry) -> SmoothLightOptionsFlow:
+        return SmoothLightOptionsFlow()
 
     @override
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Pick the light and check it can show the sunrise."""
+        """Pick the light and check that it can be drawn on."""
         wleds = self.hass.config_entries.async_entries(
             WLED_DOMAIN, include_ignore=False
         )
@@ -120,7 +118,7 @@ class WledSunriseConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
 
-class WledSunriseOptionsFlow(OptionsFlowWithReload):
+class SmoothLightOptionsFlow(OptionsFlowWithReload):
     """Brightness calibration."""
 
     async def async_step_init(

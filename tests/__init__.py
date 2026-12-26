@@ -1,1 +1,1 @@
-"""Tests for WLED Sunrise."""
+"""Tests for WLED Smooth Light."""

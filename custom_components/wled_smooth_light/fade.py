@@ -1,0 +1,151 @@
+"""Warm white pictures, on the way from what a strip shows to the brightness asked for."""
+
+from collections.abc import Sequence
+import math
+
+from .picture import Rgbw, Segment, level_of
+
+EYE = 2.2  # light = what the eye sees ** EYE
+ON_S = 0.7  # warm white spreads from the middle of each segment to its ends
+OFF_S = 1.4  # and so does darkness
+EDGE = 0.3  # width of the spreading edge, as a share of the way
+STEP_S = 0.45  # the shortest change of brightness
+SPAN_S = 0.7  # and what one from dark to full takes on top
+SETTLED = 4.74  # rate * seconds after which a glide is 95 % there
+GOLDEN = 0.6180339887498949  # spreads the rounding of neighbouring pixels evenly
+
+
+def _seen(level: float) -> float:
+    return math.pow(level / 255.0, 1.0 / EYE)
+
+
+class Glide:
+    """A level on its way to a goal, even to the eye: a critically damped spring."""
+
+    def __init__(self, level: float) -> None:
+        """Rest at a level."""
+        self.goal = level
+        self._aimed = 0.0
+        self._gap = 0.0  # to the goal when it was aimed at, and the speed then
+        self._speed = 0.0
+        self._rate = 1.0
+
+    def _at(self, now: float) -> tuple[float, float]:
+        t = now - self._aimed
+        pull = self._speed + self._rate * self._gap
+        left = math.exp(-self._rate * t)
+        return (self._gap + pull * t) * left, (
+            self._speed - self._rate * pull * t
+        ) * left
+
+    def aim(self, goal: float, now: float, seconds: float) -> None:
+        """Head for a goal, to be nearly there in some seconds."""
+        at_rest = self.level(now) == self.goal
+        gap, speed = (0.0, 0.0) if at_rest else self._at(now)
+        self._gap = gap + _seen(self.goal) - _seen(goal)
+        self._rate = SETTLED / seconds
+        low, high = sorted((0.0, -self._rate * self._gap))
+        self._speed = min(max(speed, low), high)
+        self._aimed = now
+        self.goal = goal
+
+    def level(self, now: float) -> float:
+        """The level now, exactly the goal once the rest is too small to see."""
+        seen = max(0.0, _seen(self.goal) + self._at(now)[0])
+        level = 255.0 * math.pow(seen, EYE)
+        near = max(0.1, 0.005 * self.goal)
+        return self.goal if abs(level - self.goal) <= near else level
+
+
+class Fade:
+    """Warm white that spreads over any picture while its brightness glides."""
+
+    def __init__(self, segments: list[Segment], picture: bytes, weights: Rgbw) -> None:
+        """Rest on a picture."""
+        self._pixels = [
+            (
+                4 * (seg.start + i),
+                abs(2 * i - seg.length + 1) / max(1, seg.length - 1),
+                (seg.start + i + 0.5) * GOLDEN % 1.0,
+            )
+            for seg in segments
+            for i in range(seg.length)
+        ]
+        self._weights = weights
+        self._picture: Sequence[float] = picture
+        self._light = [1.0] * len(self._pixels)  # of each pixel it starts from
+        colors = {picture[k : k + 4] for k, _, _ in self._pixels}
+        white = max(max(c) for c in colors)
+        if colors == {bytes((0, 0, 0, white))}:
+            self._level = float(white)
+            self.on: bool | None = white > 0
+        else:
+            self._level = level_of(picture, segments, weights)
+            self.on = None  # neither warm white nor dark
+        self._glide = Glide(self._level)
+        self._turned = -math.inf
+
+    @property
+    def goal(self) -> float:
+        """The level it leads to."""
+        return self._glide.goal
+
+    def aim(self, goal: int, now: float) -> None:
+        """Head for a level out of 255, 0 for off."""
+        on, level = goal > 0, self._glide.level(now)
+        seconds = STEP_S + SPAN_S * abs(_seen(goal) - _seen(level))
+        if on is not self.on:
+            if on and not level:
+                seconds = ON_S
+            self._light = [1.0] * len(self._pixels)
+            if on and self.on is None:
+                as_bright = self._weights[3] * level
+                self._light = [
+                    math.sumprod(self._picture[k : k + 4], self._weights) / as_bright
+                    for k, _, _ in self._pixels
+                ]
+            self._picture, self._level = self._drawn(now), level
+            self.on, self._turned = on, now
+        self._glide.aim(goal, now, seconds if on else OFF_S)
+
+    def done(self, now: float) -> bool:
+        """Whether the picture is final."""
+        return (
+            now - self._turned >= (ON_S if self.on else OFF_S)
+            and self._glide.level(now) == self._glide.goal
+        )
+
+    def frame(self, now: float) -> bytes:
+        """RGBW bytes for every pixel."""
+        drawn = self._drawn(now)
+        out = bytearray(len(drawn))
+        for k, _, rounding in self._pixels:
+            for c in range(k, k + 4):
+                out[c] = min(255, int(drawn[c] + rounding))
+        return bytes(out)
+
+    def _drawn(self, now: float) -> list[float]:
+        level, shares = self._glide.level(now), self._shares(now)
+        keep = level / self._level if self._level else 0.0
+        white = 0.0
+        if self.on:
+            covered = math.sumprod(shares, self._light) / (sum(shares) or 1.0)
+            white = min(255.0, level * covered)
+        drawn = [0.0] * len(self._picture)
+        for (k, _, _), share in zip(self._pixels, shares, strict=True):
+            rest = keep * (1.0 - share)
+            for c in range(k, k + 4):
+                drawn[c] = self._picture[c] * rest
+            drawn[k + 3] += white * share
+        return drawn
+
+    def _shares(self, now: float) -> list[float]:
+        """How far the new picture has replaced the old one at each pixel, 0..1."""
+        if self.on is None:
+            return [0.0] * len(self._pixels)
+        way = (now - self._turned) / (ON_S if self.on else OFF_S)
+        front = (1.0 + EDGE) * min(1.0, way)
+        shares = (
+            min(1.0, max(0.0, (front - way) / EDGE)) for _, way, _ in self._pixels
+        )
+        return [s * s * (3.0 - 2.0 * s) for s in shares]

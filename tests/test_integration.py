@@ -1,27 +1,36 @@
-"""Tests for the integration: flows, entities, the start action, repairs and diagnostics."""
+"""Tests for the integration: flows, entities, actions, repairs and diagnostics."""
 
 import asyncio
 from collections.abc import Iterator
+import copy
+from datetime import timedelta
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+    mock_restore_cache_with_extra_data,
+)
 from pytest_homeassistant.components.diagnostics import get_diagnostics_for_config_entry
 from pytest_homeassistant.typing import ClientSessionGenerator
 
-from custom_components.wled_sunrise.const import DEFAULT_CALIBRATION, DOMAIN
-from custom_components.wled_sunrise.model import Params, Segment
-from custom_components.wled_sunrise.player import Outcome, RunSpec
-from custom_components.wled_sunrise.wled import (
+from custom_components.wled_smooth_light.const import DEFAULT_CALIBRATION, DOMAIN
+from custom_components.wled_smooth_light.picture import Segment
+from custom_components.wled_smooth_light.player import Outcome, RunSpec
+from custom_components.wled_smooth_light.sunrise import Params
+from custom_components.wled_smooth_light.wled import (
     Problem,
+    Strip,
     WledClient,
     WledError,
     WledNotLive,
+    reachable,
 )
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
@@ -31,6 +40,9 @@ from homeassistant.helpers import (
 )
 from homeassistant.helpers.device_registry import format_mac
 from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
+
+from .conftest import GAMMA, STATE, plain
 
 INFO = {
     "name": "Bedroom",
@@ -41,36 +53,44 @@ INFO = {
 UNIQUE_ID = "aa:bb:cc:dd:ee:ff"
 HOST = "192.0.2.7"
 CALIBRATION = {"lux_red": 1, "lux_green": 2, "lux_blue": 3, "lux_white": 4}
-SWITCH = "switch.bedroom_sunrise"
-PROGRESS = "sensor.bedroom_sunrise_progress"
-OUTCOME = "sensor.bedroom_sunrise_last_outcome"
+LIGHT = "light.bedroom_light"
+SWITCH = "switch.bedroom_light_sunrise"
+PROGRESS = "sensor.bedroom_light_sunrise_progress"
+OUTCOME = "sensor.bedroom_light_last_sunrise"
+PREVIEW = "button.bedroom_light_sunrise_preview"
+MAXIMUM = "number.bedroom_light_maximum_brightness"
+USUAL = "number.bedroom_light_turn_on_brightness"
+DURATION = "number.bedroom_light_sunrise_duration"
+PEAK = "number.bedroom_light_sunrise_peak_brightness"
 ENTITIES = {  # entity_id: unique_id key, name, initial state
-    SWITCH: ("sunrise", "Bedroom Sunrise", "off"),
-    "button.bedroom_sunrise_preview": ("preview", "Bedroom Sunrise Preview", "unknown"),
-    "number.bedroom_sunrise_duration": ("duration", "Bedroom Sunrise Duration", "15.0"),
-    "number.bedroom_sunrise_peak_brightness": (
-        "peak",
-        "Bedroom Sunrise Peak brightness",
-        "80.0",
-    ),
-    PROGRESS: ("progress", "Bedroom Sunrise Progress", "unknown"),
-    OUTCOME: ("last_outcome", "Bedroom Sunrise Last outcome", "unknown"),
+    LIGHT: ("light", "Bedroom Light", "off"),
+    SWITCH: ("sunrise", "Bedroom Light Sunrise", "off"),
+    PREVIEW: ("sunrise_preview", "Bedroom Light Sunrise preview", "unknown"),
+    MAXIMUM: ("maximum_brightness", "Bedroom Light Maximum brightness", "100.0"),
+    USUAL: ("turn_on_brightness", "Bedroom Light Turn-on brightness", "100.0"),
+    DURATION: ("sunrise_duration", "Bedroom Light Sunrise duration", "15.0"),
+    PEAK: ("sunrise_peak", "Bedroom Light Sunrise peak brightness", "80.0"),
+    PROGRESS: ("sunrise_progress", "Bedroom Light Sunrise progress", "unknown"),
+    OUTCOME: ("last_sunrise", "Bedroom Light Last sunrise", "unknown"),
 }
 
 
-class FakeRun:
-    """Stands in for Playback; the test decides how it ends."""
+class FakePlayer:
+    """Stands in for Player; the test decides what it reaches and how it ends."""
 
-    runs: ClassVar[list[FakeRun]] = []
+    made: ClassVar[list[FakePlayer]] = []
 
-    def __init__(
-        self, client: WledClient, animate: Any, spec: RunSpec, **kw: Any
-    ) -> None:
-        """Record what the coordinator asked for."""
-        self.client, self.animate, self.spec, self.kw = client, animate, spec, kw
+    def __init__(self, client: WledClient, strip: Strip, **kw: Any) -> None:
+        """Record what the coordinator handed over."""
+        self.client, self.strip, self.kw = client, strip, kw
         self.live_confirmed = True
-        self.ended: asyncio.Future[Outcome] = asyncio.get_running_loop().create_future()
-        FakeRun.runs.append(self)
+        self.warm = True
+        self.level = self.goal = float(max(strip.picture))
+        self.fades: list[int] = []
+        self.animate: Any = None
+        self.spec: RunSpec | None = None
+        self.ended: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        FakePlayer.made.append(self)
 
     @property
     def params(self) -> Params:
@@ -78,33 +98,88 @@ class FakeRun:
         params: Params = self.animate([Segment(0, 4)]).prm
         return params
 
-    def progress(self, p: float) -> None:
-        """Report progress, as Playback does."""
-        self.kw["on_progress"](p)
+    def fade(self, level: int) -> None:
+        """Get there at once."""
+        self.finish(Outcome.INTERRUPTED)
+        self.fades.append(level)
+        self.level = self.goal = float(level)
 
-    def end(self, outcome: Outcome | BaseException) -> None:
-        """End the run with an outcome or an exception."""
-        if isinstance(outcome, BaseException):
-            self.ended.set_exception(outcome)
-        else:
-            self.ended.set_result(outcome)
+    def play(self, animate: Any, spec: RunSpec) -> None:
+        """Wait for the test to report progress."""
+        self.animate, self.spec, self.warm = animate, spec, False
 
     def stop(self) -> None:
-        """End as stopped."""
-        if not self.ended.done():
-            self.end(Outcome.STOPPED)
+        """Go back to the dark."""
+        self.goal = 0.0
+        self.finish(Outcome.STOPPED)
 
-    async def run(self) -> Outcome:
-        """Wait for the test to end the run."""
-        return await self.ended
+    def progress(self, p: float, level: float) -> None:
+        """Report progress, as Player does."""
+        self.level = self.goal = level
+        self.kw["on_progress"](p)
+
+    def finish(self, outcome: Outcome) -> None:
+        """End the sunrise, as Player does."""
+        if self.spec is not None:
+            self.spec, self.warm = None, True
+            self.kw["on_end"](outcome)
+
+    def end(self, failure: BaseException | None = None) -> None:
+        """Be done with the light, or fail."""
+        if failure is None:
+            self.ended.set_result(None)
+        else:
+            self.finish(Outcome.ERROR)
+            self.ended.set_exception(failure)
+
+    async def run(self) -> None:
+        """Wait for the test."""
+        await self.ended
 
 
 @pytest.fixture(autouse=True)
-def runs() -> Iterator[list[FakeRun]]:
-    """Every playback the coordinator started."""
-    FakeRun.runs = []
-    with patch("custom_components.wled_sunrise.coordinator.Playback", FakeRun):
-        yield FakeRun.runs
+def players() -> Iterator[list[FakePlayer]]:
+    """Every player the coordinator made."""
+    FakePlayer.made = []
+    with patch("custom_components.wled_smooth_light.coordinator.Player", FakePlayer):
+        yield FakePlayer.made
+
+
+class FakeLight:
+    """What WLED says it shows, and what it was told over HTTP."""
+
+    def __init__(self) -> None:
+        """Start switched off."""
+        self.state = plain(0, 0, 0, 0, on=False)
+        self.down = self.deaf = False
+        self.posts: list[dict[str, Any]] = []
+        self.asked = 0
+
+    async def get(self, _: WledClient, timeout: float | None = None) -> dict[str, Any]:
+        """/json/state."""
+        self.asked += 1
+        if self.down:
+            raise WledError("down")
+        return copy.deepcopy(self.state)
+
+    async def post(
+        self, _: WledClient, body: dict[str, Any], timeout: float | None = None
+    ) -> None:
+        """Take a state."""
+        if self.deaf:
+            raise WledError("deaf")
+        self.posts.append(body)
+
+
+@pytest.fixture(autouse=True)
+def light() -> Iterator[FakeLight]:
+    """The WLED light behind the address."""
+    fake = FakeLight()
+    with (
+        patch.object(WledClient, "state", lambda *a, **kw: fake.get(*a, **kw)),
+        patch.object(WledClient, "post", lambda *a, **kw: fake.post(*a, **kw)),
+    ):
+        yield fake
 
 
 @pytest.fixture(autouse=True)
@@ -112,9 +187,9 @@ def probe() -> Iterator[AsyncMock]:
     """The device check, shared by the flow, setup, each start and diagnostics."""
     mock = AsyncMock(return_value=(INFO, {}, set()))
     with (
-        patch("custom_components.wled_sunrise.config_flow.probe", mock),
-        patch("custom_components.wled_sunrise.coordinator.probe", mock),
-        patch("custom_components.wled_sunrise.diagnostics.probe", mock),
+        patch("custom_components.wled_smooth_light.config_flow.probe", mock),
+        patch("custom_components.wled_smooth_light.coordinator.probe", mock),
+        patch("custom_components.wled_smooth_light.diagnostics.probe", mock),
     ):
         yield mock
 
@@ -138,10 +213,9 @@ def add_wled(
 
 
 def sunrise_entry(hass: HomeAssistant) -> MockConfigEntry:
-    """A WLED Sunrise entry, not yet set up."""
+    """A WLED Smooth Light entry, not yet set up."""
     entry = MockConfigEntry(
         domain=DOMAIN,
-        version=2,
         entry_id="01KSUNRISE0000000000000000",
         unique_id=UNIQUE_ID,
         title="Bedroom",
@@ -153,7 +227,7 @@ def sunrise_entry(hass: HomeAssistant) -> MockConfigEntry:
 
 
 async def setup_entry(hass: HomeAssistant) -> MockConfigEntry:
-    """Set up WLED Sunrise on the WLED light."""
+    """Set up WLED Smooth Light on the WLED light."""
     add_wled(hass)
     entry = sunrise_entry(hass)
     await hass.config_entries.async_setup(entry.entry_id)
@@ -172,11 +246,17 @@ async def call(
 
 
 async def end(
-    hass: HomeAssistant, run: FakeRun, outcome: Outcome | BaseException
+    hass: HomeAssistant, player: FakePlayer, failure: BaseException | None = None
 ) -> None:
-    """End a run and let the coordinator see it."""
-    run.end(outcome)
+    """End a player's turn and let the coordinator see it."""
+    player.end(failure)
     await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def finish(hass: HomeAssistant, player: FakePlayer) -> None:
+    """Let a sunrise reach its end."""
+    player.finish(Outcome.COMPLETED)
+    await end(hass, player)
 
 
 def state(hass: HomeAssistant, entity_id: str) -> str:
@@ -184,6 +264,15 @@ def state(hass: HomeAssistant, entity_id: str) -> str:
     current = hass.states.get(entity_id)
     assert current is not None
     return current.state
+
+
+def shown(hass: HomeAssistant) -> int | None:
+    """The light's brightness, None while it's off."""
+    current = hass.states.get(LIGHT)
+    assert current is not None
+    brightness: int | None = current.attributes.get("brightness")
+    assert (current.state == "on") is (brightness is not None)
+    return brightness
 
 
 async def test_flow(hass: HomeAssistant, probe: AsyncMock) -> None:
@@ -329,7 +418,7 @@ async def test_entities_and_device(
     entry = await setup_entry(hass)
     [device] = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
     assert device.identifiers == {(DOMAIN, UNIQUE_ID)}
-    assert device.name == "Bedroom Sunrise"
+    assert device.name == "Bedroom Light"
     entries = er.async_entries_for_config_entry(entity_registry, entry.entry_id)
     assert {e.entity_id: e.unique_id for e in entries} == {
         entity_id: f"{UNIQUE_ID}_{key}" for entity_id, (key, _, _) in ENTITIES.items()
@@ -341,11 +430,13 @@ async def test_entities_and_device(
         assert (current.name, current.state) == (name, value)
     categories = {e.entity_id: e.entity_category for e in entries if e.entity_category}
     assert categories == {
-        "number.bedroom_sunrise_duration": EntityCategory.CONFIG,
-        "number.bedroom_sunrise_peak_brightness": EntityCategory.CONFIG,
+        DURATION: EntityCategory.CONFIG,
+        PEAK: EntityCategory.CONFIG,
+        MAXIMUM: EntityCategory.CONFIG,
+        USUAL: EntityCategory.CONFIG,
         OUTCOME: EntityCategory.DIAGNOSTIC,
     }
-    duration = hass.states.get("number.bedroom_sunrise_duration")
+    duration = hass.states.get(DURATION)
     assert duration is not None
     assert duration.attributes["device_class"] == "duration"
     assert duration.attributes["unit_of_measurement"] == "min"
@@ -363,56 +454,65 @@ async def test_device_goes_with_the_entry(hass: HomeAssistant) -> None:
     assert not dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
 
 
-async def test_switch_and_settings(hass: HomeAssistant, runs: list[FakeRun]) -> None:
+async def test_switch_and_settings(
+    hass: HomeAssistant, players: list[FakePlayer]
+) -> None:
     """The switch plays a sunrise with the device's settings and stops it."""
     await setup_entry(hass)
-    await call(hass, "number", "set_value", "number.bedroom_sunrise_duration", value=20)
+    await call(hass, "number", "set_value", DURATION, value=20)
     await call(hass, "switch", "turn_on", SWITCH)
-    [run] = runs
-    assert run.client.host == HOST
-    assert run.spec == RunSpec(duration_s=20 * 60)
-    assert run.params.peak == 0.8 and run.params.weights == tuple(
+    [player] = players
+    assert player.client.host == HOST
+    assert player.spec == RunSpec(duration_s=20 * 60)
+    assert player.params.peak == 0.8 and player.params.weights == tuple(
         DEFAULT_CALIBRATION.values()
     )
     assert state(hass, SWITCH) == "on" and state(hass, PROGRESS) == "0.0"
-    run.progress(0.5)
+    player.progress(0.5, 11.4)
     assert state(hass, PROGRESS) == "50.0"
     await call(hass, "switch", "turn_on", SWITCH)
-    assert len(runs) == 1
+    assert len(players) == 1
     with pytest.raises(HomeAssistantError, match="already running"):
-        await call(hass, "button", "press", "button.bedroom_sunrise_preview")
+        await call(hass, "button", "press", PREVIEW)
     await call(hass, "switch", "turn_off", SWITCH)
-    await hass.async_block_till_done(wait_background_tasks=True)
     assert state(hass, SWITCH) == "off" and state(hass, PROGRESS) == "unknown"
     assert state(hass, OUTCOME) == "stopped"
+    await call(hass, "switch", "turn_on", SWITCH)
+    assert len(players) == 1 and player.spec == RunSpec(duration_s=20 * 60)
+    await call(hass, "switch", "turn_off", SWITCH)
+    await end(hass, player)
+    await call(hass, "switch", "turn_off", SWITCH)
+    assert len(players) == 1
 
 
-async def test_start_action(hass: HomeAssistant, runs: list[FakeRun]) -> None:
-    """wled_sunrise.start takes minutes and percent, defaulting to the device's settings."""
+async def test_start_action(hass: HomeAssistant, players: list[FakePlayer]) -> None:
+    """wled_smooth_light.start takes minutes and percent, defaulting to the device's settings."""
     await setup_entry(hass)
-    await call(hass, DOMAIN, "start", SWITCH, duration=5, peak=50)
-    assert runs[-1].spec.duration_s == 300 and runs[-1].params.peak == 0.5
-    await end(hass, runs[-1], Outcome.COMPLETED)
+    await call(hass, DOMAIN, "start_sunrise", SWITCH, duration=5, peak=50)
+    assert players[-1].spec == RunSpec(duration_s=300)
+    assert players[-1].params.peak == 0.5
+    await finish(hass, players[-1])
     assert state(hass, OUTCOME) == "completed"
-    await call(hass, DOMAIN, "start", SWITCH)
-    assert runs[-1].spec.duration_s == 15 * 60 and runs[-1].params.peak == 0.8
+    await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    assert players[-1].spec == RunSpec(duration_s=15 * 60)
+    assert players[-1].params.peak == 0.8
 
 
-async def test_preview(hass: HomeAssistant, runs: list[FakeRun]) -> None:
-    """Preview plays a one-minute sunrise, holds it, then restores the light."""
+async def test_preview(hass: HomeAssistant, players: list[FakePlayer]) -> None:
+    """Preview plays a one-minute sunrise, holds it, then goes back."""
     await setup_entry(hass)
-    await call(hass, "button", "press", "button.bedroom_sunrise_preview")
-    assert runs[-1].spec == RunSpec(duration_s=60, hold_s=5)
+    await call(hass, "button", "press", PREVIEW)
+    assert players[-1].spec == RunSpec(duration_s=60, hold_s=5)
 
 
 @pytest.mark.parametrize("failure", [WledError("gone"), RuntimeError("bug")])
 async def test_run_fails(
-    hass: HomeAssistant, runs: list[FakeRun], failure: Exception
+    hass: HomeAssistant, players: list[FakePlayer], failure: Exception
 ) -> None:
     """A failed run ends as an error and frees the light."""
     entry = await setup_entry(hass)
-    await call(hass, DOMAIN, "start", SWITCH)
-    await end(hass, runs[-1], failure)
+    await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    await end(hass, players[-1], failure)
     assert state(hass, OUTCOME) == "error" and state(hass, SWITCH) == "off"
     assert entry.runtime_data.last_error == (
         "gone" if isinstance(failure, WledError) else None
@@ -420,7 +520,7 @@ async def test_run_fails(
 
 
 async def test_start_checks_the_light(
-    hass: HomeAssistant, probe: AsyncMock, runs: list[FakeRun]
+    hass: HomeAssistant, probe: AsyncMock, players: list[FakePlayer]
 ) -> None:
     """Each start checks the light: unreachable or unable fails, and settings become repairs."""
     entry = await setup_entry(hass)
@@ -429,21 +529,21 @@ async def test_start_checks_the_light(
     with pytest.raises(
         HomeAssistantError, match="Could not reach the WLED device at 192.0.2.7"
     ):
-        await call(hass, DOMAIN, "start", SWITCH)
+        await call(hass, DOMAIN, "start_sunrise", SWITCH)
     probe.side_effect, probe.return_value = (
         None,
         (INFO, {}, {Problem.REALTIME_OFF, Problem.GAMMA_APPLIED}),
     )
     with pytest.raises(HomeAssistantError, match="Receive UDP realtime is off"):
-        await call(hass, DOMAIN, "start", SWITCH)
-    assert runs == []
+        await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    assert players == []
     realtime = issues.async_get_issue(DOMAIN, f"realtime_off_{entry.entry_id}")
     gamma = issues.async_get_issue(DOMAIN, f"gamma_applied_{entry.entry_id}")
     assert realtime is not None and realtime.severity is ir.IssueSeverity.ERROR
     assert gamma is not None and gamma.severity is ir.IssueSeverity.WARNING
     probe.return_value = (INFO, {}, {Problem.GAMMA_APPLIED})
-    await call(hass, DOMAIN, "start", SWITCH)
-    assert len(runs) == 1
+    await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    assert len(players) == 1
     assert issues.async_get_issue(DOMAIN, f"realtime_off_{entry.entry_id}") is None
     assert issues.async_get_issue(DOMAIN, f"gamma_applied_{entry.entry_id}") is not None
 
@@ -470,15 +570,15 @@ async def test_setup_checks_the_light(hass: HomeAssistant, probe: AsyncMock) -> 
 
 
 async def test_blocked_stream_raises_a_repair(
-    hass: HomeAssistant, runs: list[FakeRun]
+    hass: HomeAssistant, players: list[FakePlayer]
 ) -> None:
     """A stream that never arrives raises a repair, cleared by one that does, and by removing the entry."""
     entry = await setup_entry(hass)
     issues = ir.async_get(hass)
     issue_id = f"stream_blocked_{entry.entry_id}"
-    await call(hass, DOMAIN, "start", SWITCH)
-    runs[-1].live_confirmed = False
-    await end(hass, runs[-1], WledNotLive("blocked"))
+    await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    players[-1].live_confirmed = False
+    await end(hass, players[-1], WledNotLive("blocked"))
     issue = issues.async_get_issue(DOMAIN, issue_id)
     assert issue is not None and issue.translation_placeholders == {
         "name": "Bedroom",
@@ -488,30 +588,52 @@ async def test_blocked_stream_raises_a_repair(
         state(hass, OUTCOME) == "error" and entry.runtime_data.last_error == "blocked"
     )
 
-    await call(hass, DOMAIN, "start", SWITCH)
-    await end(hass, runs[-1], Outcome.COMPLETED)
+    await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    await finish(hass, players[-1])
     assert issues.async_get_issue(DOMAIN, issue_id) is None
 
-    await call(hass, DOMAIN, "start", SWITCH)
-    runs[-1].live_confirmed = False
-    await end(hass, runs[-1], WledNotLive("blocked"))
+    await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    players[-1].live_confirmed = False
+    await end(hass, players[-1], WledNotLive("blocked"))
     await hass.config_entries.async_remove(entry.entry_id)
     assert issues.async_get_issue(DOMAIN, issue_id) is None
 
 
-async def test_unload_cancels_the_run(hass: HomeAssistant, runs: list[FakeRun]) -> None:
-    """Unloading cancels the running sunrise, which restores the light."""
+async def test_unload_cancels_the_run(
+    hass: HomeAssistant, players: list[FakePlayer]
+) -> None:
+    """Unloading cancels the running sunrise, which goes back to what showed before."""
     entry = await setup_entry(hass)
     coordinator = entry.runtime_data
     await call(hass, "switch", "turn_on", SWITCH)
-    assert coordinator.running
+    assert coordinator.sunrise_running
     await hass.config_entries.async_unload(entry.entry_id)
     assert entry.state is ConfigEntryState.NOT_LOADED
-    assert runs[-1].ended.cancelled() and not coordinator.running
+    assert players[-1].ended.cancelled()
+
+
+async def test_stopping_home_assistant_cancels_the_run(
+    hass: HomeAssistant, players: list[FakePlayer]
+) -> None:
+    """Home Assistant waits until the light is left in order, whether or not anything is drawn."""
+    await setup_entry(hass)
+    kitchen = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="11:22:33:44:55:66",
+        title="Kitchen",
+        data={},
+        options={"calibration": DEFAULT_CALIBRATION},
+    )
+    kitchen.add_to_hass(hass)
+    add_wled(hass, unique_id="112233445566")
+    await hass.config_entries.async_setup(kitchen.entry_id)
+    await call(hass, "light", "turn_on", LIGHT)
+    await hass.async_stop(force=True)
+    assert players[-1].ended.cancelled()
 
 
 async def test_follows_the_wled_integration(
-    hass: HomeAssistant, runs: list[FakeRun]
+    hass: HomeAssistant, players: list[FakePlayer]
 ) -> None:
     """The light is found by MAC in the WLED integration, at whatever address it has now."""
     entry = sunrise_entry(hass)
@@ -521,18 +643,20 @@ async def test_follows_the_wled_integration(
     add_wled(hass, unique_id="AABBCCDDEEFF", host="wled-new.local")
     add_wled(hass, unique_id="001122334455", host="someone-else.local")
     await hass.config_entries.async_reload(entry.entry_id)
-    await call(hass, DOMAIN, "start", SWITCH)
-    assert runs[-1].client.host == "wled-new.local"
+    await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    assert players[-1].client.host == "wled-new.local"
 
 
-async def test_wled_gone_while_loaded(hass: HomeAssistant, runs: list[FakeRun]) -> None:
+async def test_wled_gone_while_loaded(
+    hass: HomeAssistant, players: list[FakePlayer]
+) -> None:
     """A light that left the WLED integration can't start."""
     await setup_entry(hass)
     [wled] = hass.config_entries.async_entries("wled")
     hass.config_entries.async_update_entry(wled, unique_id="001122334455")
     with pytest.raises(HomeAssistantError, match="isn't in the WLED integration"):
-        await call(hass, DOMAIN, "start", SWITCH)
-    assert runs == []
+        await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    assert players == []
 
 
 async def test_diagnostics(
@@ -549,9 +673,14 @@ async def test_diagnostics(
     )
     assert await get_diagnostics_for_config_entry(hass, hass_client, entry) == {
         "options": {"calibration": DEFAULT_CALIBRATION},
-        "settings": {"duration_min": 15.0, "peak_pct": 80.0},
-        "state": {"progress": None, "last_outcome": None},
-        "running": False,
+        "settings": {
+            "maximum_pct": 100.0,
+            "turn_on_pct": 100.0,
+            "sunrise_minutes": 15.0,
+            "sunrise_peak_pct": 80.0,
+        },
+        "state": {"level": 0, "sunrise_progress": None, "last_sunrise": None},
+        "sunrise_running": False,
         "last_error": None,
         "device": {
             "info": {**INFO, "ip": "**REDACTED**", "mac": "**REDACTED**"},
@@ -566,3 +695,227 @@ async def test_diagnostics(
     hass.config_entries.async_update_entry(wled, unique_id="001122334455")
     result = await get_diagnostics_for_config_entry(hass, hass_client, entry)
     assert result["device"] == {"error": "not in the WLED integration"}
+
+
+async def configure(hass: HomeAssistant, maximum: float, usual: float) -> None:
+    """Set how bright the light gets, and how bright it turns on."""
+    await call(hass, "number", "set_value", MAXIMUM, value=maximum)
+    await call(hass, "number", "set_value", USUAL, value=usual)
+
+
+async def test_light_turns_on_and_off(
+    hass: HomeAssistant, players: list[FakePlayer]
+) -> None:
+    """Brightness is a share of the maximum, and shows as it was asked for."""
+    await setup_entry(hass)
+    await configure(hass, 80, 68)
+    await call(hass, "light", "turn_on", LIGHT)
+    assert shown(hass) == 173  # 68 % of 255
+    await call(hass, "light", "turn_on", LIGHT, brightness=255)
+    assert shown(hass) == 255
+    await call(hass, "light", "turn_on", LIGHT, brightness=3)
+    assert shown(hass) == 3
+    await call(hass, "light", "turn_off", LIGHT)
+    assert shown(hass) is None
+    [player] = players
+    assert GAMMA is not None
+    usual, full, low, off = player.fades
+    assert (full, low, off) == (205, 2, 0)  # 204 isn't in the gamma table
+    assert abs(usual - 0.8 * 173) <= 1 and usual in GAMMA
+    assert player.kw["usual"] == usual
+
+
+async def test_light_that_is_off_stays_alone(
+    hass: HomeAssistant, players: list[FakePlayer]
+) -> None:
+    """There's nothing to draw when a dark light is turned off."""
+    await setup_entry(hass)
+    await call(hass, "light", "turn_off", LIGHT)
+    assert players == [] and shown(hass) is None
+
+
+async def test_light_during_a_sunrise(
+    hass: HomeAssistant, players: list[FakePlayer]
+) -> None:
+    """The light shows how bright the sunrise is; turning it on keeps that and ends the sunrise."""
+    await setup_entry(hass)
+    await configure(hass, 80, 68)
+    await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    assert shown(hass) == 2 and state(hass, SWITCH) == "on"
+    [player] = players
+    player.progress(0.8, 101.5)
+    assert shown(hass) == 128
+    await call(hass, "light", "turn_on", LIGHT)
+    assert shown(hass) == 128 and state(hass, SWITCH) == "off"
+    assert state(hass, OUTCOME) == "interrupted" and abs(player.fades[-1] - 102) <= 1
+
+    await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    player.progress(1.0, 551.0)
+    assert shown(hass) == 255
+    await call(hass, "light", "turn_on", LIGHT)
+    assert shown(hass) == 255 and player.fades[-1] == 205
+
+    await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    player.progress(0.8, 101.5)
+    await call(hass, "light", "turn_on", LIGHT, brightness=40)
+    assert shown(hass) == 40 and state(hass, SWITCH) == "off"
+
+    await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    await call(hass, "light", "turn_off", LIGHT)
+    assert shown(hass) is None and state(hass, SWITCH) == "off"
+    assert player.fades[-1] == 0
+
+
+@pytest.mark.parametrize(
+    ("service", "data", "post", "brightness"),
+    [
+        (
+            "turn_on",
+            {"brightness": 100},
+            {"bri": reachable(100, GAMMA), "tt": 7, "bs": 0},
+            100,
+        ),
+        ("turn_off", {}, {"on": False, "tt": 14, "bs": 0}, None),
+        ("turn_on", {}, {"on": True, "bri": 255, "tt": 7, "bs": 5}, 255),
+    ],
+)
+async def test_effects_are_faded_by_wled(
+    hass: HomeAssistant,
+    players: list[FakePlayer],
+    light: FakeLight,
+    service: str,
+    data: dict[str, Any],
+    post: dict[str, Any],
+    brightness: int | None,
+) -> None:
+    """An effect keeps its colors when its brightness changes; just turning on brings warm white."""
+    light.state = {**STATE, "on": True}
+    await setup_entry(hass)
+    assert shown(hass) == 77
+    await call(hass, "light", service, LIGHT, **data)
+    assert players == [] and shown(hass) == brightness
+    [body] = light.posts
+    assert post.items() <= body.items()
+    assert ("seg" in body) is (service == "turn_on" and not data)
+    light.deaf = True
+    with pytest.raises(HomeAssistantError, match="Could not reach the WLED device"):
+        await call(hass, "light", service, LIGHT, **data)
+
+
+async def test_light_follows_wled(
+    hass: HomeAssistant, players: list[FakePlayer], light: FakeLight
+) -> None:
+    """A change made elsewhere shows once the WLED integration reports it, or by the next look."""
+    add_wled(hass)
+    [wled] = hass.config_entries.async_entries("wled")
+    registry = er.async_get(hass)
+    main = registry.async_get_or_create(
+        "light", "wled", "aabbccddeeff", config_entry=wled
+    ).entity_id
+    registry.async_get_or_create("select", "wled", "aabbccddeeff_x", config_entry=wled)
+    add_wled(hass, unique_id="001122334455")
+    entry = sunrise_entry(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert shown(hass) is None
+
+    light.state = plain(0, 0, 0, 255, bri=139)
+    hass.states.async_set(main, "on")
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=2))
+    await hass.async_block_till_done()
+    assert shown(hass) == 139
+
+    light.state = plain(0, 0, 0, 0, on=False)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=40))
+    await hass.async_block_till_done()
+    assert shown(hass) is None
+
+    await call(hass, "light", "turn_on", LIGHT, brightness=200)
+    asked = light.asked
+    hass.states.async_set(main, "off")
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=90))
+    await hass.async_block_till_done()
+    assert light.asked == asked and shown(hass) == 200
+    await end(hass, players[-1])
+    assert shown(hass) is None
+
+
+async def test_light_that_cannot_be_reached(
+    hass: HomeAssistant, players: list[FakePlayer], light: FakeLight
+) -> None:
+    """The light is unavailable until it answers again; starting a sunrise fails out loud."""
+    await setup_entry(hass)
+    light.down = True
+    with pytest.raises(HomeAssistantError, match="Could not reach the WLED device"):
+        await call(hass, "light", "turn_on", LIGHT)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=40))
+    await hass.async_block_till_done()
+    assert state(hass, LIGHT) == "unavailable" and state(hass, SWITCH) == "off"
+    with pytest.raises(HomeAssistantError, match="Could not reach the WLED device"):
+        await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    assert players == []
+    light.down = False
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=50))
+    await hass.async_block_till_done()
+    assert shown(hass) is None and state(hass, LIGHT) == "off"
+
+
+async def test_new_maximum_shows_at_once(
+    hass: HomeAssistant, players: list[FakePlayer], light: FakeLight
+) -> None:
+    """The light keeps its brightness, so its level moves with the maximum."""
+    await setup_entry(hass)
+    await call(hass, "number", "set_value", MAXIMUM, value=90)
+    assert players == []
+    await call(hass, "light", "turn_on", LIGHT, brightness=255)
+    await call(hass, "number", "set_value", MAXIMUM, value=60)
+    [player] = players
+    assert len(player.fades) == 2 and abs(player.fades[-1] - 153) <= 1
+    assert shown(hass) == 255
+    light.state = plain(0, 0, 0, 255, bri=player.fades[-1])
+    await end(hass, player)
+    assert shown(hass) == 255
+
+    light.state = plain(0, 0, 0, 255, bri=100)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=40))
+    await hass.async_block_till_done()
+    assert shown(hass) == 167  # of a maximum of 153
+    await call(hass, "number", "set_value", MAXIMUM, value=80)
+    assert len(players) == 1 and shown(hass) == 125
+
+
+async def test_settings_are_restored(hass: HomeAssistant) -> None:
+    """The numbers survive a restart."""
+    values = {DURATION: 20.0, MAXIMUM: 80.0, USUAL: 68.0}
+    mock_restore_cache_with_extra_data(
+        hass,
+        [
+            (
+                State(entity_id, str(value)),
+                {
+                    "native_max_value": 100,
+                    "native_min_value": 1,
+                    "native_step": 1,
+                    "native_unit_of_measurement": "%",
+                    "native_value": value,
+                },
+            )
+            for entity_id, value in values.items()
+        ],
+    )
+    entry = await setup_entry(hass)
+    for entity_id, value in values.items():
+        assert state(hass, entity_id) == str(value)
+    settings = entry.runtime_data.settings
+    assert (settings.maximum_pct, settings.turn_on_pct) == (80, 68)
+    assert settings.sunrise_peak_pct == 80
+
+
+async def test_no_segments(hass: HomeAssistant, light: FakeLight) -> None:
+    """Without segments there's nothing to draw on."""
+    light.state["seg"] = []
+    add_wled(hass)
+    entry = sunrise_entry(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.SETUP_RETRY

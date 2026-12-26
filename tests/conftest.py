@@ -11,7 +11,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 import pytest
 
-from custom_components.wled_sunrise.wled import WledClient
+from custom_components.wled_smooth_light.wled import Strip, WledClient, gamma_table
 
 INFO = {
     "name": "Test",
@@ -47,10 +47,21 @@ STATE: dict[str, Any] = {
         },
     ],
 }
-
+GAMMA = gamma_table({})
+assert GAMMA is not None
 
 SHOW_S = 0.015  # WLED shows a streamed frame up to this late
 DRAW_S = 0.024  # and redraws the segments this often
+REALTIME_S = 2.5  # and waits this long for the next frame
+
+
+def plain(*color: int, on: bool = True, bri: int = 255) -> dict[str, Any]:
+    """A state with one color on both segments."""
+    state = copy.deepcopy(STATE)
+    state.update(on=on, bri=bri)
+    for seg in state["seg"]:
+        seg.update(fx=0, bri=255, col=[list(color), OFF, OFF])
+    return state
 
 
 class _Receiver(asyncio.DatagramProtocol):
@@ -62,7 +73,7 @@ class _Receiver(asyncio.DatagramProtocol):
 
 
 class FakeWled:
-    """Just enough of WLED for Playback."""
+    """Enough of WLED to know every picture its LEDs show."""
 
     def __init__(self) -> None:
         """Start with a light that's off, two segments of four RGBW pixels."""
@@ -71,11 +82,12 @@ class FakeWled:
         self.cfg: dict[str, Any] | None = {}  # None: hidden behind a settings PIN
         self.posts: list[dict[str, Any]] = []
         self.packets: list[bytes] = []
+        self.lit: list[bytes] = []  # what the LEDs showed, RGBW
         self.live = False
-        self.streamed: list[list[int]] = []
-        self.drawn: list[list[int]] = []
-        self.shown: list[list[list[int]]] = []  # every picture the LEDs got, RGBW
+        self.brightness = 0
+        self.pixels = self.drawn = bytes(32)
         self.timers: list[asyncio.TimerHandle] = []
+        self.timeout: asyncio.TimerHandle | None = None
         app = web.Application()
         app.router.add_get("/json/info", self._info)
         app.router.add_get("/json/state", self._state)
@@ -85,28 +97,51 @@ class FakeWled:
         self.session: aiohttp.ClientSession
         self.udp: asyncio.DatagramTransport
 
-    def _later(self, delay: float, action: Callable[[], None]) -> None:
-        self.timers.append(asyncio.get_running_loop().call_later(delay, action))
+    def become(self, state: dict[str, Any]) -> None:
+        """Show a state, as if it had been there for long."""
+        self.state = copy.deepcopy(state)
+        self.brightness = state["bri"] if state["on"] else 0
+        self._draw()
+        self.lit = self.lit[-1:]
+
+    @property
+    def strip(self) -> Strip:
+        """What the integration makes of the state."""
+        return Strip(copy.deepcopy(self.state), GAMMA)
+
+    def _later(self, delay: float, action: Callable[[], None]) -> asyncio.TimerHandle:
+        timer = asyncio.get_running_loop().call_later(delay, action)
+        self.timers.append(timer)
+        return timer
 
     def _receive(self, data: bytes) -> None:
         self.packets.append(data)
+        overridden = self.state["lor"]
+        if not self.live and not overridden:  # realtimeLock()
+            self.pixels = bytes(32)
+            self.brightness = self.brightness or self.state["bri"]
         self.live = True
-        if not self.state["lor"]:
-            self.streamed = [list(data[i : i + 4]) for i in range(10, len(data), 4)]
+        if not overridden:
+            self.pixels = data[10:]
+        if self.timeout is not None:
+            self.timeout.cancel()
+        self.timeout = self._later(REALTIME_S, self._exit_live)
         self._later(SHOW_S, self._show)
 
     def _show(self) -> None:
         """WS2812FX::show(): the stream while live, else the segments as last drawn."""
+        assert GAMMA is not None
         streaming = self.live and not self.state["lor"]
-        self.shown.append(self.streamed if streaming else self.drawn)
+        pixels = self.pixels if streaming else [GAMMA[v] for v in self.drawn]
+        self.lit.append(bytes(round(v * self.brightness / 255) for v in pixels))
 
     def _draw(self) -> None:
         """WS2812FX::service(), which WLED skips during a stream."""
         if self.live and not self.state["lor"]:
             return
-        self.drawn = [
-            s["col"][0] for s in self.state["seg"] for _ in range(s["start"], s["stop"])
-        ]
+        self.drawn = b"".join(
+            bytes(s["col"][0]) * (s["stop"] - s["start"]) for s in self.state["seg"]
+        )
         self._show()
 
     def _exit_live(self) -> None:
@@ -114,6 +149,7 @@ class FakeWled:
         if self.live:
             self.live = False
             self.state["lor"] = 0
+            self.brightness = self.state["bri"] if self.state["on"] else 0
             self._show()
 
     async def _info(self, _: web.Request) -> web.Response:
@@ -140,6 +176,8 @@ class FakeWled:
             target.update(
                 {k: v for k, v in seg.items() if k in {"on", "bri", "fx", "col"}}
             )
+        if body.keys() & {"on", "bri", "seg"}:
+            self.brightness = self.state["bri"] if self.state["on"] else 0
         self._later(DRAW_S, self._draw)
         return web.json_response({"success": True})
 
@@ -187,7 +225,7 @@ def no_deprecated_api_use(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
         message
         for record in caplog.get_records("setup") + caplog.get_records("call")
         if record.levelno >= logging.WARNING
-        and "wled_sunrise" in (message := record.getMessage())
+        and "wled_smooth_light" in (message := record.getMessage())
         and ("Detected" in message or "deprecated" in message)
     ]
     assert not reports

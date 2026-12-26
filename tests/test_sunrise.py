@@ -1,17 +1,16 @@
-"""Tests for the sunrise model."""
+"""Tests for the pictures of a sunrise."""
 
 import itertools
 
 import pytest
 
-from custom_components.wled_sunrise.model import (
+from custom_components.wled_smooth_light.picture import Segment, estimate_lux
+from custom_components.wled_smooth_light.sunrise import (
     KEYFRAME_SETS,
     Params,
     Renderer,
-    Segment,
     brightness,
     ease_out,
-    estimate_lux,
     mix_ratio,
 )
 

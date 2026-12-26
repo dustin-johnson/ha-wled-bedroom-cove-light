@@ -7,8 +7,11 @@ from typing import Any
 import aiohttp
 from yarl import URL
 
+from .picture import Segment
+
 DDP_PORT = 4048
 DDP_MAX_DATA = 1440  # 360 RGBW pixels per packet
+BLACK = [0, 0, 0, 0]
 
 type Json = dict[str, Any]
 
@@ -22,7 +25,7 @@ class WledNotLive(WledError):
 
 
 class Problem(StrEnum):
-    """A device setting that stops or distorts the sunrise."""
+    """A device setting that stops or distorts what is streamed."""
 
     NO_WHITE = "no_white"
     REALTIME_OFF = "realtime_off"
@@ -67,7 +70,7 @@ class WledClient:
             ) as resp:
                 resp.raise_for_status()
                 result: Json = await resp.json()
-        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+        except (aiohttp.ClientError, OSError, ValueError) as err:
             raise WledError(f"{self.host}{path}: {err!r}") from err
         return result
 
@@ -83,19 +86,20 @@ class WledClient:
         """Return /cfg.json."""
         return await self._request("/cfg.json")
 
-    async def post(self, body: Json) -> None:
+    async def post(self, body: Json, timeout: float | None = None) -> None:
         """Apply a partial state."""
-        await self._request("/json/state", body)
+        await self._request("/json/state", body, timeout)
 
     async def open_stream(self) -> None:
         """Open the UDP endpoint that send_frame uses."""
         if self._transport is None:
-            (
-                self._transport,
-                _,
-            ) = await asyncio.get_running_loop().create_datagram_endpoint(
-                asyncio.DatagramProtocol, remote_addr=(self.host, self.ddp_port)
-            )
+            loop = asyncio.get_running_loop()
+            try:
+                self._transport, _ = await loop.create_datagram_endpoint(
+                    asyncio.DatagramProtocol, remote_addr=(self.host, self.ddp_port)
+                )
+            except OSError as err:
+                raise WledError(f"{self.host}: {err!r}") from err
 
     def send_frame(self, data: bytes) -> None:
         """Send RGBW bytes for pixels 0..n-1 as one DDP frame, split into packets."""
@@ -133,13 +137,93 @@ def gamma_table(cfg: Json) -> list[int] | None:
 
 def color_input_for(level: int, table: list[int] | None) -> int:
     """Color value that WLED's gamma turns into `level`, or the closest it can reach."""
-    if table is None:
+    if table is None or not level:
         return level
     return min(range(256), key=lambda x: (abs(table[x] - level), -x))
 
 
+def reachable(level: int, table: list[int] | None) -> int:
+    """The level closest to `level` that a plain color can show."""
+    return level if table is None else table[color_input_for(level, table)]
+
+
+class Strip:
+    """What WLED shows by itself, and the states that make it show plain colors."""
+
+    def __init__(self, state: Json, gamma: list[int] | None) -> None:
+        """Read /json/state; `gamma` is the device's color gamma table."""
+        segs = [s for s in state.get("seg", []) if s.get("stop", 0) > s.get("start", 0)]
+        if not segs:
+            raise WledError("the light has no segments")
+        self._gamma = gamma
+        self.segments = {
+            s["id"]: Segment(s["start"], s["stop"] - s["start"]) for s in segs
+        }
+        self.saved: Json = {k: state[k] for k in ("on", "bri", "seg")}
+        self.bri: int = state["bri"] if state["on"] else 0
+        lit = [s for s in segs if self.bri and s.get("on", True)]
+        # an effect, or single pixels someone set; only WLED knows what they look like
+        self.effect = any(s.get("fx") or s.get("frz") for s in lit)
+        # whether it's plain colors at full brightness already, so that a stream can start right away
+        self.plain = (
+            self.bri == 255
+            and not state.get("lor")
+            and not self.effect
+            and all(s.get("on", True) and s.get("bri", 255) == 255 for s in segs)
+        )
+        picture = bytearray(4 * max(s["stop"] for s in segs))
+        if not self.effect:
+            for s in lit:
+                start, stop = 4 * s["start"], 4 * s["stop"]
+                color = self._shown(s["col"][0], s.get("bri", 255))
+                picture[start:stop] = color * (s["stop"] - s["start"])
+        self.picture = bytes(picture)  # RGBW as the LEDs get it
+
+    def _shown(self, color: list[int], bri: int) -> bytes:
+        levels = [round(v * bri / 255) for v in (*color, 0)[:4]]
+        if self._gamma is not None:
+            levels = [self._gamma[v] for v in levels]
+        return bytes(round(v * self.bri / 255) for v in levels)
+
+    def reachable(self, level: int) -> int:
+        """The level closest to `level` that a plain color can show."""
+        return reachable(level, self._gamma)
+
+    def colors(self, picture: bytes) -> Json:
+        """The state that shows a picture with a single color per segment, at full brightness."""
+        return {
+            "on": True,
+            "bri": 255,
+            "tt": 0,
+            "lor": 0,
+            "seg": [
+                self._segment(i, picture[4 * s.start : 4 * s.start + 4])
+                for i, s in self.segments.items()
+            ],
+        }
+
+    def white(self, level: int) -> Json:
+        """The state that shows warm white at a level."""
+        return self.colors(bytes((0, 0, 0, level)) * (len(self.picture) // 4))
+
+    def off(self, level: int) -> Json:
+        """The state that's off, ends the stream, and turns on as warm white at a level."""
+        return {**self.white(level), "on": False, "live": False}
+
+    def _segment(self, i: int, color: bytes) -> Json:
+        col = [color_input_for(c, self._gamma) for c in color]
+        return {
+            "id": i,
+            "on": True,
+            "bri": 255,
+            "fx": 0,
+            "frz": False,
+            "col": [col, BLACK, BLACK],
+        }
+
+
 def check_device(info: Json, cfg: Json) -> set[Problem]:
-    """Settings that stop (BLOCKING) or distort the sunrise."""
+    """Settings that stop (BLOCKING) or distort what is streamed."""
     problems = set()
     leds = info.get("leds", {})
     if not (leds.get("lc", 0) & 0x02 or leds.get("rgbw")):

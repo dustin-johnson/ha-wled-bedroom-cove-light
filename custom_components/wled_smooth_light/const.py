@@ -1,8 +1,8 @@
-"""Constants for WLED Sunrise."""
+"""Constants for WLED Smooth Light."""
 
-from .model import DEFAULT_LUX
+from .picture import DEFAULT_LUX
 
-DOMAIN = "wled_sunrise"
+DOMAIN = "wled_smooth_light"
 WLED_DOMAIN = "wled"
 
 CONF_WLED_ENTRY = "wled_entry"
@@ -11,8 +11,8 @@ CONF_LUX = ("lux_red", "lux_green", "lux_blue", "lux_white")
 
 DEFAULT_CALIBRATION = dict(zip(CONF_LUX, DEFAULT_LUX, strict=True))
 
-DEFAULT_DURATION_MIN = 15.0
-DEFAULT_PEAK_PCT = 80.0
+DEFAULT_SUNRISE_MINUTES = 15.0
+DEFAULT_SUNRISE_PEAK_PCT = 80.0
 
 PREVIEW_S = 60.0
 PREVIEW_HOLD_S = 5.0
