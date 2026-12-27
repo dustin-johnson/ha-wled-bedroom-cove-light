@@ -15,7 +15,7 @@ from custom_components.wled_bedroom_cove_light.picture import (
     Segment,
     level_of,
 )
-from custom_components.wled_bedroom_cove_light.wled import gamma_table
+from custom_components.wled_bedroom_cove_light.wled import gamma_tables
 
 COVE = [Segment(0, 131), Segment(131, 131)]
 LINEAR = {"light": {"gc": {"col": 1.0}}}
@@ -24,7 +24,7 @@ STEEP = {"light": {"gc": {"val": 2.8}}}
 
 def levels(cfg: dict[str, object], strips: int) -> list[float]:
     """What lasts on a light with these settings."""
-    return lasting(set(gamma_table(cfg) or range(256)), strips, halved=True)
+    return lasting(set(gamma_tables(cfg)[0]), strips, halved=True)
 
 
 def runs(picture: bytes) -> list[tuple[int, int]]:
