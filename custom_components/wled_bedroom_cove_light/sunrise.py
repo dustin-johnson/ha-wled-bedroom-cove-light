@@ -41,7 +41,7 @@ KEYFRAME_SETS: dict[str, Keyframes] = {
 class Params:
     """Shape of the sunrise."""
 
-    peak: float = 1.0  # 1.0 = every channel at 255 at the end
+    peak: float = 1.0  # 1.0 = every channel at the maximum at the end
     spread: float = 1.5  # how far the edges lag the center
     shape: float = 1.5  # lag profile: 1 = tent, 2 = rounder
     curve: float = (
@@ -156,7 +156,7 @@ class Renderer:
             raise ValueError("no segments to render")
         self.size = max(s.start + s.length for s in self.segments)
         self.lut = build_lut(prm)
-        self.peak_code = max(0, min(255, round(255 * prm.peak)))
+        self.peak = max(0.0, min(1.0, prm.peak))
         self.lag = []
         for seg in self.segments:
             n = seg.length
@@ -167,12 +167,12 @@ class Renderer:
             )
         self.theta = _thresholds(prm, self.segments)
 
-    def frame(self, p: float) -> bytes:
-        """RGBW bytes at progress p (0..1)."""
+    def frame(self, p: float, maximum: float = 255.0) -> bytes:
+        """RGBW bytes at progress p (0..1), no channel above the maximum."""
         out = bytearray(4 * self.size)
         pe = ease_out(p, self.prm.ease)
         n1 = self.prm.lut_size - 1
-        scale = float(self.peak_code)
+        scale = float(round(self.peak * maximum))
         lut = self.lut
         for seg, lag, theta in zip(self.segments, self.lag, self.theta, strict=True):
             k = 4 * seg.start

@@ -51,8 +51,10 @@ def test_starts_red_in_the_center() -> None:
 
 
 def test_peak_scales_the_end() -> None:
-    """Peak scales the final color."""
-    assert set(Renderer(Params(peak=0.5), TWIN).frame(1.0)) == {128}
+    """Peak scales the final color, as a share of the maximum."""
+    r = Renderer(Params(peak=0.5), TWIN)
+    assert set(r.frame(1.0)) == {128} and set(r.frame(1.0, 204)) == {102}
+    assert max(max(r.frame(i / 200, 204)) for i in range(201)) == 102
 
 
 def test_gaps_stay_black() -> None:

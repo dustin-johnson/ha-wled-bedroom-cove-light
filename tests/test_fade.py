@@ -22,9 +22,14 @@ def white(level: int) -> bytes:
     return bytes((0, 0, 0, level)) * 82
 
 
-def fade(picture: bytes) -> Fade:
+def fade(picture: bytes, maximum: int = 255) -> Fade:
     """A fade that starts from a picture."""
-    return Fade(SEGMENTS, picture, DEFAULT_LUX)
+    return Fade(SEGMENTS, picture, DEFAULT_LUX, maximum)
+
+
+def sunrise(progress: float) -> bytes:
+    """A sunrise up to 80 % of a maximum of 204."""
+    return Renderer(Params(peak=0.8), SEGMENTS).frame(progress, 204)
 
 
 def film(fade: Fade, *asks: tuple[float, int], seconds: float = 3.0) -> list[list[int]]:
@@ -107,12 +112,12 @@ def test_no_pixel_stands_out_after_turning_around() -> None:
             assert all(b <= a + 1 for a, b in itertools.pairwise(picture[27:41]))
 
 
-@pytest.mark.parametrize("progress", [0.5, 0.8])
+@pytest.mark.parametrize("progress", [0.5, 0.8, 0.9])
 def test_white_takes_over_from_a_sunrise(progress: float) -> None:
     """Warm white as bright as the sunrise replaces it without much of a change in light."""
-    picture = Renderer(Params(peak=0.8), SEGMENTS).frame(progress)
+    picture = sunrise(progress)
     level = level_of(picture, SEGMENTS, DEFAULT_LUX)
-    change = fade(picture)
+    change = fade(picture, 204)
     assert change.on is None and change.goal == level and change.done(0.0)
     assert change.frame(0.0) == picture
     change.aim(round(level), 0.0)
@@ -130,6 +135,57 @@ def test_a_brighter_sunrise_dims_to_the_maximum() -> None:
     end.aim(204, 0.0)
     levels = [level_of(end.frame(t * TICK), SEGMENTS, DEFAULT_LUX) for t in range(150)]
     assert levels == sorted(levels, reverse=True) and levels[-1] == pytest.approx(204)
+
+
+@pytest.mark.parametrize("goal", [204, 102, 20])
+@pytest.mark.parametrize(
+    "picture", [*map(sunrise, (0.7, 0.8, 0.9, 1.0)), bytes((0, 0, 100, 0)) * 82]
+)
+def test_no_channel_goes_above_the_maximum(picture: bytes, goal: int) -> None:
+    """Keeping the brightness even on the way to warm white doesn't overdrive anything."""
+    change = fade(picture, 204)
+    change.aim(goal, 0.0)
+    assert max(max(change.frame(t * TICK)) for t in range(150)) <= 204
+    assert change.frame(3.0) == white(goal)
+
+
+def test_a_picture_keeps_its_share_of_the_maximum() -> None:
+    """With a new maximum its colors stay, and it glides to the new brightness."""
+    picture = bytes((200, 90, 0, 1)) * 41 + bytes((0, 0, 40, 200)) * 41
+    change, now = fade(picture, 200), 0.0
+    for maximum, colors in (
+        (80, ((80, 36, 0, 1), (0, 0, 16, 80))),  # what's lit stays lit
+        (255, ((255, 115, 0, 3), (0, 0, 51, 255))),
+    ):
+        before = [change.frame(now)]
+        change.limit(maximum, now)
+        after = [change.frame(now + t * TICK) for t in range(100)]
+        for a, b in itertools.pairwise(before + after):
+            assert max(abs(x - y) for x, y in zip(a, b, strict=True)) <= 16
+        lit = [level_of(p, SEGMENTS, DEFAULT_LUX) for p in after]
+        assert lit in (sorted(lit), sorted(lit, reverse=True))
+        now += 2.0
+        assert change.done(now) and after[-1] == b"".join(bytes(c) * 41 for c in colors)
+
+
+def test_a_picture_above_the_maximum_comes_down_to_a_new_one() -> None:
+    """Whatever it was before, no channel ends up above the maximum."""
+    change = fade(bytes((255, 100, 0, 0)) * 82, 204)
+    assert change.frame(0.0) == bytes((255, 100, 0, 0)) * 82
+    change.limit(153, 0.0)
+    assert change.frame(2.0) == bytes((153, 60, 0, 0)) * 82
+
+
+def test_white_takes_over_while_a_picture_still_follows_the_maximum() -> None:
+    """The fade starts from what shows at that moment."""
+    change = fade(sunrise(1.0), 204)
+    change.limit(102, 0.0)
+    before = change.frame(0.2)
+    change.aim(100, 0.2)
+    after = [change.frame(0.2 + t * TICK) for t in range(150)]
+    assert max(abs(a - b) for a, b in zip(before, after[0], strict=True)) <= 1
+    lit = [level_of(p, SEGMENTS, DEFAULT_LUX) for p in after]
+    assert lit == sorted(lit, reverse=True) and after[-1] == white(100)
 
 
 def test_glide_never_overshoots() -> None:

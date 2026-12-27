@@ -38,9 +38,12 @@ class Glide:
             self._speed - self._rate * pull * t
         ) * left
 
-    def aim(self, goal: float, now: float, seconds: float) -> None:
-        """Head for a goal, to be nearly there in some seconds."""
-        at_rest = self.level(now) == self.goal
+    def aim(self, goal: float, now: float, seconds: float | None = None) -> None:
+        """Head for a goal, to be nearly there in some seconds, by default as many as the change needs."""
+        level = self.level(now)
+        if seconds is None:
+            seconds = STEP_S + SPAN_S * abs(_seen(goal) - _seen(level))
+        at_rest = level == self.goal
         gap, speed = (0.0, 0.0) if at_rest else self._at(now)
         self._gap = gap + _seen(self.goal) - _seen(goal)
         self._rate = SETTLED / seconds
@@ -60,8 +63,15 @@ class Glide:
 class Fade:
     """Warm white that spreads over any picture while its brightness glides."""
 
-    def __init__(self, segments: list[Segment], picture: bytes, weights: Rgbw) -> None:
-        """Rest on a picture."""
+    def __init__(
+        self,
+        segments: list[Segment],
+        picture: bytes,
+        weights: Rgbw,
+        maximum: float = 255.0,
+    ) -> None:
+        """Rest on a picture; `maximum` is the most any channel gets on the way to another."""
+        self._segments = segments
         self._pixels = [
             (
                 4 * (seg.start + i),
@@ -72,6 +82,8 @@ class Fade:
             for i in range(seg.length)
         ]
         self._weights = weights
+        self._maximum = maximum
+        self._top = max(maximum, *picture)  # it may start from more
         self._picture: Sequence[float] = picture
         self._light = [1.0] * len(self._pixels)  # of each pixel it starts from
         colors = {picture[k : k + 4] for k, _, _ in self._pixels}
@@ -92,8 +104,8 @@ class Fade:
 
     def aim(self, goal: int, now: float) -> None:
         """Head for a level out of 255, 0 for off."""
-        on, level = goal > 0, self._glide.level(now)
-        seconds = STEP_S + SPAN_S * abs(_seen(goal) - _seen(level))
+        on, level, drawn = goal > 0, self._glide.level(now), self._drawn(now)
+        seconds = None if on else OFF_S
         if on is not self.on:
             if on and not level:
                 seconds = ON_S
@@ -101,12 +113,24 @@ class Fade:
             if on and self.on is None:
                 as_bright = self._weights[3] * level
                 self._light = [
-                    math.sumprod(self._picture[k : k + 4], self._weights) / as_bright
+                    math.sumprod(drawn[k : k + 4], self._weights) / as_bright
                     for k, _, _ in self._pixels
                 ]
-            self._picture, self._level = self._drawn(now), level
+            self._picture, self._level = drawn, level
             self.on, self._turned = on, now
-        self._glide.aim(goal, now, seconds if on else OFF_S)
+        self._top = max(self._maximum, *drawn)
+        self._glide.aim(goal, now, seconds)
+
+    def limit(self, maximum: float, now: float) -> None:
+        """Change the maximum; any picture but warm white keeps its share of it."""
+        if self.on is None:
+            share = maximum / max(self._maximum, *self._picture)
+            picture = bytes(max(round(v * share), v > 0) for v in self._picture)
+            self._picture = picture
+            self._level = level_of(picture, self._segments, self._weights)
+            self._top = max(self._top, maximum)
+            self._glide.aim(self._level, now)
+        self._maximum = maximum
 
     def done(self, now: float) -> bool:
         """Whether the picture is final."""
@@ -130,12 +154,11 @@ class Fade:
         white = 0.0
         if self.on:
             covered = math.sumprod(shares, self._light) / (sum(shares) or 1.0)
-            white = min(255.0, level * covered)
+            white = min(self._top, level * covered)
         drawn = [0.0] * len(self._picture)
         for (k, _, _), share in zip(self._pixels, shares, strict=True):
-            rest = keep * (1.0 - share)
             for c in range(k, k + 4):
-                drawn[c] = self._picture[c] * rest
+                drawn[c] = min(self._top, self._picture[c] * keep) * (1.0 - share)
             drawn[k + 3] += white * share
         return drawn
 

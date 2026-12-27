@@ -30,7 +30,13 @@ from custom_components.wled_bedroom_cove_light.wled import (
 )
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant, State
+from homeassistant.core import (
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    State,
+    callback,
+)
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
@@ -39,6 +45,7 @@ from homeassistant.helpers import (
     issue_registry as ir,
 )
 from homeassistant.helpers.device_registry import format_mac
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
@@ -84,9 +91,10 @@ class FakePlayer:
         """Record what the coordinator handed over."""
         self.client, self.strip, self.kw = client, strip, kw
         self.live_confirmed = True
-        self.warm = True
+        self.warm = not any(strip.picture[:3])
         self.level = self.goal = float(max(strip.picture))
         self.fades: list[int] = []
+        self.limits: list[int] = []
         self.animate: Any = None
         self.spec: RunSpec | None = None
         self.ended: asyncio.Future[None] = asyncio.get_running_loop().create_future()
@@ -103,6 +111,10 @@ class FakePlayer:
         self.finish(Outcome.INTERRUPTED)
         self.fades.append(level)
         self.level = self.goal = float(level)
+
+    def limit(self, maximum: int) -> None:
+        """Record the new maximum."""
+        self.limits.append(maximum)
 
     def play(self, animate: Any, spec: RunSpec) -> None:
         """Wait for the test to report progress."""
@@ -724,7 +736,7 @@ async def test_light_turns_on_and_off(
     usual, full, low, off = player.fades
     assert (full, low, off) == (205, 2, 0)  # 204 isn't in the gamma table
     assert abs(usual - 0.8 * 173) <= 1 and usual in GAMMA
-    assert player.kw["usual"] == usual
+    assert (player.kw["usual"], player.kw["maximum"]) == (usual, full)
 
 
 async def test_light_that_is_off_stays_alone(
@@ -866,7 +878,7 @@ async def test_light_that_cannot_be_reached(
 async def test_new_maximum_shows_at_once(
     hass: HomeAssistant, players: list[FakePlayer], light: FakeLight
 ) -> None:
-    """The light keeps its brightness, so its level moves with the maximum."""
+    """The light keeps its brightness, whoever set it, so its level moves with the maximum."""
     await setup_entry(hass)
     await call(hass, "number", "set_value", MAXIMUM, value=90)
     assert players == []
@@ -874,6 +886,7 @@ async def test_new_maximum_shows_at_once(
     await call(hass, "number", "set_value", MAXIMUM, value=60)
     [player] = players
     assert len(player.fades) == 2 and abs(player.fades[-1] - 153) <= 1
+    assert player.limits == [player.fades[-1]]
     assert shown(hass) == 255
     light.state = plain(0, 0, 0, 255, bri=player.fades[-1])
     await end(hass, player)
@@ -884,11 +897,77 @@ async def test_new_maximum_shows_at_once(
     await hass.async_block_till_done()
     assert shown(hass) == 167  # of a maximum of 153
     await call(hass, "number", "set_value", MAXIMUM, value=80)
-    assert len(players) == 1 and shown(hass) == 125
+    assert players[-1].fades == [reachable(134, GAMMA)] and shown(hass) == 167
+
+    await call(hass, "light", "turn_off", LIGHT)
+    await call(hass, "number", "set_value", MAXIMUM, value=50)
+    assert len(players) == 2 and players[-1].fades[-1] == 0 and shown(hass) is None
+
+
+async def test_new_maximum_during_and_after_a_sunrise(
+    hass: HomeAssistant, players: list[FakePlayer], light: FakeLight
+) -> None:
+    """The sunrise goes on, and its final color stays, both with their share of the maximum."""
+    await setup_entry(hass)
+    await configure(hass, 80, 68)
+    await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    [player] = players
+    assert player.kw["maximum"] == 205 and player.params.peak == 0.8
+    player.progress(0.8, 101.5)
+    assert shown(hass) == 128
+    await call(hass, "number", "set_value", MAXIMUM, value=40)
+    assert player.limits == [reachable(102, GAMMA)] and player.fades == []
+    assert shown(hass) == 128 and state(hass, SWITCH) == "on"
+    light.state = plain(154, 154, 154, 154)
+    await finish(hass, player)
+    assert shown(hass) == 255
+
+    await call(hass, "number", "set_value", MAXIMUM, value=60)
+    player = players[-1]
+    assert player.kw["maximum"] == reachable(102, GAMMA)
+    assert player.limits == [reachable(153, GAMMA)] and player.fades == []
+    assert shown(hass) == 255 and state(hass, OUTCOME) == "completed"
+
+
+async def test_new_maximum_of_an_effect(
+    hass: HomeAssistant, players: list[FakePlayer], light: FakeLight
+) -> None:
+    """WLED dims it."""
+    light.state = {**STATE, "on": True, "bri": 255}
+    await setup_entry(hass)
+    await call(hass, "number", "set_value", MAXIMUM, value=80)
+    assert light.posts == [{"bri": 205, "tt": 7, "bs": 0}]
+    assert players == [] and shown(hass) == 255
+
+
+async def test_new_maximum_just_after_the_light_went_off(
+    hass: HomeAssistant, players: list[FakePlayer], light: FakeLight
+) -> None:
+    """A light that was turned off elsewhere, which nobody noticed yet, stays off."""
+    light.state = plain(0, 0, 0, 255)
+    await setup_entry(hass)
+    light.state["on"] = False
+    await call(hass, "number", "set_value", MAXIMUM, value=80)
+    assert players[-1].fades == [] and light.posts == []
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=40))
+    await hass.async_block_till_done()
+    assert shown(hass) is None
+
+
+async def test_new_maximum_out_of_reach(
+    hass: HomeAssistant, players: list[FakePlayer], light: FakeLight
+) -> None:
+    """It's kept for later, but whoever set it learns that the light doesn't follow."""
+    light.state = plain(0, 0, 0, 255)
+    await setup_entry(hass)
+    light.down = True
+    with pytest.raises(HomeAssistantError, match="Could not reach the WLED device"):
+        await call(hass, "number", "set_value", MAXIMUM, value=80)
+    assert players == [] and state(hass, MAXIMUM) == "80.0"
 
 
 async def test_settings_are_restored(hass: HomeAssistant) -> None:
-    """The numbers survive a restart."""
+    """The numbers survive a restart, and are there before the light."""
     values = {DURATION: 20.0, MAXIMUM: 80.0, USUAL: 68.0}
     mock_restore_cache_with_extra_data(
         hass,
@@ -906,7 +985,16 @@ async def test_settings_are_restored(hass: HomeAssistant) -> None:
             for entity_id, value in values.items()
         ],
     )
+    maximum: list[float] = []
+
+    @callback
+    def light_changed(_: Event[EventStateChangedData]) -> None:
+        [entry] = hass.config_entries.async_entries(DOMAIN)
+        maximum.append(entry.runtime_data.settings.maximum_pct)
+
+    async_track_state_change_event(hass, LIGHT, light_changed)
     entry = await setup_entry(hass)
+    assert maximum[0] == 80
     for entity_id, value in values.items():
         assert state(hass, entity_id) == str(value)
     settings = entry.runtime_data.settings

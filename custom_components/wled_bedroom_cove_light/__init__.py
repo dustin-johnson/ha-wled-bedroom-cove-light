@@ -9,13 +9,8 @@ from .const import DOMAIN
 from .coordinator import ISSUES, CoveLightConfigEntry, CoveLightCoordinator, issue_id
 from .services import async_setup_services
 
-PLATFORMS = (
-    Platform.BUTTON,
-    Platform.LIGHT,
-    Platform.NUMBER,
-    Platform.SENSOR,
-    Platform.SWITCH,
-)
+SETTINGS = (Platform.NUMBER,)
+PLATFORMS = (Platform.BUTTON, Platform.LIGHT, Platform.SENSOR, Platform.SWITCH)
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
@@ -31,12 +26,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: CoveLightConfigEntry) ->
     await coordinator.async_config_entry_first_refresh()
     coordinator.async_follow()
     entry.runtime_data = coordinator
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    forward = hass.config_entries.async_forward_entry_setups
+    await forward(entry, SETTINGS)  # restored before anything can turn the light on
+    await forward(entry, PLATFORMS)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: CoveLightConfigEntry) -> None:
     """Unload; whatever is being drawn is cancelled with the entry, which leaves the light in order."""
-    await hass.config_entries.async_unload_platforms_or_raise(entry, PLATFORMS)
+    platforms = (*SETTINGS, *PLATFORMS)
+    await hass.config_entries.async_unload_platforms_or_raise(entry, platforms)
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: CoveLightConfigEntry) -> None:

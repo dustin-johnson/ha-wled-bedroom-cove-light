@@ -22,9 +22,15 @@ this integration draws every fade itself:
 - **A new command takes over from whatever shows at that moment**, however quickly they come.
 - **During or after a sunrise**, a brightness fades to warm white at that brightness. Just turning the light on
   keeps the brightness the sunrise has reached.
+- **Nothing goes above the Maximum brightness**: not the light at 100%, not a sunrise, and not what comes back
+  after one. Set it once to keep the LEDs from getting too hot. A new maximum shows at once, whatever is on.
 
 When a fade is done, WLED shows the result as an ordinary solid color. WLED's own effects keep their colors when
 the brightness changes. WLED fades those, since only it knows what they look like.
+
+The maximum is a limit for each color channel. A sunrise ends with all four of them on, so it heats the strip more
+than warm white does at the same maximum. If that's too much, lower the *Sunrise peak brightness*. What you set in
+WLED itself isn't limited.
 
 ## The sunrise
 
@@ -84,12 +90,12 @@ Each light gets a device named after it, such as *Bedroom Light*, with these ent
 | Entity | |
 | --- | --- |
 | *Bedroom Light* (light) | [Warm white](#the-light): on, off or a brightness. During a sunrise it shows the brightness of warm white that would be as bright. |
-| **Maximum brightness** (number) | Percent of full drive when the light is at 100%, 10–100. Default 100. |
+| **Maximum brightness** (number) | The most any color channel gets, whatever the light shows, in percent of full drive, 10–100. It's what the light at 100% gets. Default 100. |
 | **Turn-on brightness** (number) | Brightness of the light when it's turned on without one, 1–100%. Default 100. |
 | **Sunrise** (switch) | On while a sunrise is running. Turn on to start one now; turn off to stop it and fade back to what the light showed before. |
 | **Sunrise preview** (button) | The whole sunrise in one minute, a five-second hold, then the light fades back. Use it to check that the setup works. |
 | **Sunrise duration** (number) | Minutes, 1–60. Default 15. Used by the switch, and by the action when it's given no duration. |
-| **Sunrise peak brightness** (number) | Percent of full drive at the end of a sunrise, 1–100. Default 80. |
+| **Sunrise peak brightness** (number) | Percent of the maximum brightness at the end of a sunrise, 1–100. Default 80. |
 | **Sunrise progress** (sensor) | Percent while running. |
 | **Last sunrise** (diagnostic sensor) | How the last sunrise ended: completed, stopped, interrupted or error. Errors are logged. |
 
@@ -113,7 +119,7 @@ target:
   entity_id: switch.bedroom_light_sunrise
 data:
   duration: 20   # minutes; optional, defaults to the Sunrise duration entity
-  peak: 80       # percent; optional
+  peak: 80       # percent of the maximum brightness; optional
 ```
 
 To stop a sunrise and fade back, turn the switch off.
@@ -200,7 +206,8 @@ the integration's options under **Brightness calibration**. Only the ratios matt
 
 `tools/sunrise.py` also has `sim`, which prints smoothness metrics for a set of parameters, and `stream`, which
 plays a sunrise from your computer, for example `--speed 10` to watch a 15-minute sunrise in 90 seconds. Ctrl+C
-stops it and restores the light. It needs Python 3.14 and `pip install aiohttp`.
+stops it and restores the light. It needs Python 3.14 and `pip install aiohttp`, and doesn't know the *Maximum
+brightness*: `lux` lights up each channel fully, and `stream` goes up to `--peak`, 1.0 by default.
 
 ## Troubleshooting
 
@@ -224,7 +231,7 @@ Under `custom_components/wled_bedroom_cove_light/`, each part has one job:
 | --- | --- |
 | `fade.py`, `sunrise.py` | Only make pictures, from numbers. They don't know of each other, WLED or Home Assistant. |
 | `picture.py` | What a picture is, and how bright it looks. |
-| `player.py` | The one owner of the strip while something moves on it: takes it over as it is, plays pictures, and leaves WLED with the result. |
+| `player.py` | The one owner of the strip while something moves on it: takes it over as it is, plays pictures within the maximum brightness, and leaves WLED with the result. |
 | `wled.py` | WLED's JSON API and realtime input. |
 | `coordinator.py` | What the light was asked for and what it shows, for the entities. |
 

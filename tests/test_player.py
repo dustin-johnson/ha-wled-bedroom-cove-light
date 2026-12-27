@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable
 from functools import partial
+import itertools
 from typing import Any
 
 import pytest
@@ -19,6 +20,7 @@ from custom_components.wled_bedroom_cove_light.wled import (
 from .conftest import GAMMA, STATE, FakeWled, plain
 
 DARK = bytes(32)
+HALF = reachable(128, GAMMA)
 QUICK = {
     fade: {"ON_S": 0.2, "OFF_S": 0.3, "STEP_S": 0.15, "SPAN_S": 0.1},
     player: {"LINGER_S": 0.15, "SETTLE_S": 0.06, "EFFECT_OFF_S": 0.02},
@@ -46,7 +48,7 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> None:
 class Draw:
     """A player at work on the fake device, with what it reported."""
 
-    def __init__(self, wled: FakeWled) -> None:
+    def __init__(self, wled: FakeWled, maximum: int = 255) -> None:
         """Take the strip as it is."""
         self.wled = wled
         self.progress: list[float] = []
@@ -54,6 +56,7 @@ class Draw:
         self.player = Player(
             wled.client(),
             wled.strip,
+            maximum=maximum,
             usual=139,
             on_progress=self.progress.append,
             on_end=self.ended.append,
@@ -231,6 +234,110 @@ async def test_stop_goes_back(wled: FakeWled, state: dict[str, Any]) -> None:
     assert not wled.live and wled.state["on"] is state["on"]
     assert all(abs(a - b) <= 1 for a, b in zip(wled.lit[-1], before, strict=True))
     assert wled.strip.effect is (state["seg"][0]["fx"] != 0 and state["on"])
+
+
+async def test_nothing_gets_above_the_maximum(wled: FakeWled) -> None:
+    """Not a sunrise, nor the way from it to warm white, nor a level that's too high."""
+    draw = Draw(wled, HALF)
+    await draw.play(duration_s=0.3)
+    assert wled.lit[-1] == bytes([HALF] * 32)
+    draw = Draw(wled, HALF)
+    await draw.fade(255)
+    assert wled.lit[-1] == white(HALF) and draw.player.goal == HALF
+    assert max(max(picture) for picture in wled.lit) == HALF
+
+
+async def test_wled_turns_on_within_the_maximum(wled: FakeWled) -> None:
+    """The level left for WLED to turn on at by itself isn't above it either."""
+    wled.become(plain(0, 0, 0, 200))
+    await Draw(wled, 100).fade(0)
+    wled.state["on"] = True
+    assert wled.strip.picture == white(100)
+
+
+@pytest.mark.parametrize(
+    ("state", "after"),
+    [
+        (plain(0, 0, 0, 255), white(HALF)),
+        (plain(255, 180, 0, 0), bytes((HALF, 60, 0, 0)) * 8),
+        (plain(170, 170, 170, 170), None),
+        ({**plain(200, 90, 0, 0), "bri": 100}, None),
+    ],
+)
+async def test_goes_back_within_the_maximum(
+    wled: FakeWled, state: dict[str, Any], after: bytes | None
+) -> None:
+    """What was brighter than the maximum before a sunrise isn't anymore; the rest is as it was."""
+    wled.become(state)
+    expected = after or wled.lit[-1]
+    await Draw(wled, HALF).play(duration_s=0.1, hold_s=0.0)
+    assert all(abs(a - b) <= 1 for a, b in zip(wled.lit[-1], expected, strict=True))
+
+
+async def test_an_effect_goes_back_within_the_maximum(wled: FakeWled) -> None:
+    """An effect may light up a channel as far as its brightness goes."""
+    for bri, after in ((255, 100), (77, 77)):
+        wled.become({**STATE, "on": True, "bri": bri})
+        await Draw(wled, 100).play(duration_s=0.1, hold_s=0.0)
+        assert wled.strip.effect and wled.state["bri"] == after
+
+
+async def test_new_maximum_during_a_sunrise(wled: FakeWled) -> None:
+    """The sunrise goes on with its share of it, without a jump, up to the new end."""
+    draw = Draw(wled)
+    draw.player.play(sunrise(), RunSpec(duration_s=5, start_progress=0.85, fps=50))
+    task = draw.start()
+    await asyncio.sleep(0.3)
+    before = len(wled.lit)
+    draw.player.limit(HALF)
+    await asyncio.sleep(0.3)
+    lower = wled.lit[before - 1 :]
+    assert max(lower[-1]) <= HALF < max(lower[0])
+    for a, b in itertools.pairwise(lower):
+        assert max(abs(x - y) for x, y in zip(a, b, strict=True)) < 40
+    await task
+    await asyncio.sleep(0.05)
+    assert draw.ended == [Outcome.COMPLETED] and wled.lit[-1] == bytes([HALF] * 32)
+
+
+async def test_new_maximum_at_the_very_end_of_a_sunrise(wled: FakeWled) -> None:
+    """The sunrise isn't over before it's there."""
+    draw = Draw(wled)
+
+    def progress(p: float) -> None:
+        if p == 1.0:
+            draw.player.limit(HALF)
+
+    draw.player = Player(wled.client(), wled.strip, on_progress=progress)
+    await draw.play(duration_s=0.2)
+    assert bytes([255] * 32) in wled.lit and wled.lit[-1] == bytes([HALF] * 32)
+
+
+async def test_new_maximum_after_a_sunrise(wled: FakeWled) -> None:
+    """The color that WLED holds follows, down and up."""
+    wled.become(plain(255, 255, 255, 255))
+    for before, maximum in ((255, HALF), (HALF, 255)):
+        wled.lit = wled.lit[-1:]
+        draw = Draw(wled, before)
+        draw.player.limit(maximum)
+        await draw.player.run()
+        await asyncio.sleep(0.05)
+        assert wled.lit[-1] == bytes([maximum] * 32)
+        assert is_steady(levels(wled)) and len({*wled.lit}) > 5
+        assert not wled.live and wled.state["on"] and draw.ended == []
+
+
+async def test_new_maximum_while_it_goes_back(wled: FakeWled) -> None:
+    """It holds for what comes back after a sunrise, too."""
+    wled.become({**STATE, "on": True, "bri": 200})
+    draw = Draw(wled)
+    draw.player.play(sunrise(), RunSpec(duration_s=60, start_progress=0.8))
+    task = draw.start()
+    await asyncio.sleep(0.3)
+    draw.player.stop()
+    draw.player.limit(100)
+    await task
+    assert wled.strip.effect and wled.state["bri"] == 100
 
 
 async def test_hold_then_go_back(wled: FakeWled) -> None:

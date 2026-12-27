@@ -10,7 +10,7 @@ import json
 import math
 from typing import Any, Protocol
 
-from .fade import Fade
+from .fade import Fade, Glide
 from .picture import DEFAULT_LUX, Rgbw, Segment, level_of
 from .wled import Json, Strip, WledClient, WledError, WledNotLive
 
@@ -46,8 +46,8 @@ class Outcome(StrEnum):
 class Animation(Protocol):
     """Pictures for progress 0..1; the last one is a single color."""
 
-    def frame(self, p: float) -> bytes:
-        """RGBW bytes for pixels 0..n-1 at progress p (0..1)."""
+    def frame(self, p: float, maximum: float) -> bytes:
+        """RGBW bytes for pixels 0..n-1 at progress p (0..1), no channel above the maximum."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -133,16 +133,22 @@ class Player:
         strip: Strip,
         *,
         weights: Rgbw = DEFAULT_LUX,
+        maximum: int = 255,
         usual: int = 255,
         on_progress: Callable[[float], None] = lambda _: None,
         on_end: Callable[[Outcome], None] = lambda _: None,
     ) -> None:
-        """Prepare to draw; `usual` is the level WLED gets to turn on at by itself."""
+        """Prepare to draw.
+
+        No channel gets more than `maximum`, except on the way down from more. `usual` is the
+        level WLED gets to turn on at by itself.
+        """
         self.client = client
         self.live_confirmed = False
         self._strip = strip
         self._segments = list(strip.segments.values())
         self._weights = weights
+        self._maximum = Glide(maximum)
         self._usual = usual
         self._on_progress = on_progress
         self._on_end = on_end
@@ -178,6 +184,12 @@ class Player:
         self._end(Outcome.INTERRUPTED)
         self._after = None
         self._ask(level)
+
+    def limit(self, maximum: int) -> None:
+        """Change the maximum; an animation or a color keeps its share of it, warm white needs a new level."""
+        self._asked, self._settled = _now(), False
+        self._maximum.aim(maximum, self._asked)
+        self._fade.limit(maximum, self._asked)
 
     def play(
         self, animate: Callable[[list[Segment]], Animation], spec: RunSpec
@@ -229,12 +241,15 @@ class Player:
             self.client.close()
 
     def _rest(self) -> Fade:
-        return Fade(self._segments, self._frame, self._weights)
+        return Fade(self._segments, self._frame, self._weights, self._maximum.goal)
 
     def _ask(self, level: int) -> None:
         self._asked = _now()
-        self._fade.aim(self._strip.reachable(level), self._asked)
+        self._fade.aim(self._strip.reachable(self._within(level)), self._asked)
         self._settled = False
+
+    def _within(self, level: int) -> int:
+        return min(level, round(self._maximum.goal))
 
     def _end(self, outcome: Outcome, *, back: bool = False) -> None:
         playing, self._playing = self._playing, None
@@ -284,7 +299,8 @@ class Player:
             p = min(
                 1.0, spec.start_progress + (now - t0) * spec.speed / spec.duration_s
             )
-            await self._show(playing.animation.frame(p), spec.fps)
+            maximum = self._maximum.level(now)
+            await self._show(playing.animation.frame(p, maximum), spec.fps)
             if self._playing is not playing:
                 return
             if int(p * 100) != percent:
@@ -297,7 +313,7 @@ class Player:
                 if changed and self._playing is playing:
                     self._end(Outcome.INTERRUPTED)
                     self._yielded = self._settled = True
-            elif p >= 1.0:
+            elif p >= 1.0 and maximum == self._maximum.goal:
                 top = top or now
                 if now - top >= (spec.hold_s or 0.0):
                     self._end(Outcome.COMPLETED, back=spec.hold_s is not None)
@@ -318,10 +334,11 @@ class Player:
             await post({"live": False})
             self._live = self._plain = self._yielded = False
         elif not any(self._frame):
-            await post(strip.off(self._usual))
+            await post(strip.off(self._within(self._usual)))
             self._live = self._plain = False
             if self._after is not None:
-                await post({**self._after, "tt": 7, "bs": 0})
+                bri = strip.bri_within(self._maximum.goal)
+                await post({**self._after, "bri": bri, "tt": 7, "bs": 0})
         else:
             asked = self._asked
             await post(strip.colors(self._frame))

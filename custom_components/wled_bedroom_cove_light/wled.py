@@ -202,6 +202,11 @@ class Strip:
             ],
         }
 
+    def bri_within(self, maximum: float) -> int:
+        """Its brightness, or less if any channel gets more than the maximum."""
+        most = self.bri if self.effect else max(self.picture)
+        return round(self.bri * min(1.0, maximum / most))
+
     def white(self, level: int) -> Json:
         """The state that shows warm white at a level."""
         return self.colors(bytes((0, 0, 0, level)) * (len(self.picture) // 4))

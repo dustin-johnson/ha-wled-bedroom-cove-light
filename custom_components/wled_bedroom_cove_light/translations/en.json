@@ -105,7 +105,7 @@
       "description": "Starts a sunrise now. The light stays at the final color when it ends. Turn the sunrise switch off to stop it and fade back to what the light showed before.",
       "fields": {
         "duration": { "name": "Duration", "description": "Minutes. Defaults to the light's Sunrise duration." },
-        "peak": { "name": "Peak brightness", "description": "Percent. Defaults to the light's Sunrise peak brightness." }
+        "peak": { "name": "Peak brightness", "description": "Percent of the light's Maximum brightness. Defaults to its Sunrise peak brightness." }
       }
     }
   }
