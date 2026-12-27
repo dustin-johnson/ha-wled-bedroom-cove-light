@@ -454,7 +454,7 @@ async def test_entities_and_device(
     assert duration is not None
     assert duration.attributes["device_class"] == "duration"
     assert duration.attributes["unit_of_measurement"] == "s"
-    assert (duration.attributes["min"], duration.attributes["max"]) == (30, 3600)
+    assert (duration.attributes["min"], duration.attributes["max"]) == (1, 3600)
     outcome = hass.states.get(OUTCOME)
     assert outcome is not None
     assert outcome.attributes["device_class"] == "enum"
