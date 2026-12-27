@@ -1,20 +1,20 @@
-"""Base entity for WLED Smooth Light."""
+"""Base entity for WLED Bedroom Cove Light."""
 
 from typing import override
 
 from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .coordinator import SmoothLightCoordinator
+from .coordinator import CoveLightCoordinator
 
 
-class SmoothLightEntity(CoordinatorEntity[SmoothLightCoordinator]):
+class CoveLightEntity(CoordinatorEntity[CoveLightCoordinator]):
     """An entity on the light's device."""
 
     _attr_has_entity_name = True
 
     def __init__(
-        self, coordinator: SmoothLightCoordinator, description: EntityDescription
+        self, coordinator: CoveLightCoordinator, description: EntityDescription
     ) -> None:
         """Attach the entity to the device."""
         super().__init__(coordinator)

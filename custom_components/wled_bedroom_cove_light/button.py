@@ -7,8 +7,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import PREVIEW_HOLD_S, PREVIEW_S
-from .coordinator import SmoothLightConfigEntry
-from .entity import SmoothLightEntity
+from .coordinator import CoveLightConfigEntry
+from .entity import CoveLightEntity
 
 PARALLEL_UPDATES = 0
 
@@ -19,14 +19,14 @@ PREVIEW = ButtonEntityDescription(
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: SmoothLightConfigEntry,
+    entry: CoveLightConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Add the button."""
     async_add_entities([PreviewButton(entry.runtime_data, PREVIEW)])
 
 
-class PreviewButton(SmoothLightEntity, ButtonEntity):
+class PreviewButton(CoveLightEntity, ButtonEntity):
     """Plays the whole sunrise in a minute, holds the end for a few seconds, then fades back."""
 
     @override

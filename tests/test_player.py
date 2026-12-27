@@ -7,10 +7,14 @@ from typing import Any
 
 import pytest
 
-from custom_components.wled_smooth_light import fade, player
-from custom_components.wled_smooth_light.player import Outcome, Player, RunSpec
-from custom_components.wled_smooth_light.sunrise import Params, Renderer
-from custom_components.wled_smooth_light.wled import WledError, WledNotLive, reachable
+from custom_components.wled_bedroom_cove_light import fade, player
+from custom_components.wled_bedroom_cove_light.player import Outcome, Player, RunSpec
+from custom_components.wled_bedroom_cove_light.sunrise import Params, Renderer
+from custom_components.wled_bedroom_cove_light.wled import (
+    WledError,
+    WledNotLive,
+    reachable,
+)
 
 from .conftest import GAMMA, STATE, FakeWled, plain
 

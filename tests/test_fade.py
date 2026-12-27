@@ -5,9 +5,13 @@ import random
 
 import pytest
 
-from custom_components.wled_smooth_light.fade import Fade, Glide
-from custom_components.wled_smooth_light.picture import DEFAULT_LUX, Segment, level_of
-from custom_components.wled_smooth_light.sunrise import Params, Renderer
+from custom_components.wled_bedroom_cove_light.fade import Fade, Glide
+from custom_components.wled_bedroom_cove_light.picture import (
+    DEFAULT_LUX,
+    Segment,
+    level_of,
+)
+from custom_components.wled_bedroom_cove_light.sunrise import Params, Renderer
 
 SEGMENTS = [Segment(0, 41), Segment(41, 41)]
 TICK = 0.02

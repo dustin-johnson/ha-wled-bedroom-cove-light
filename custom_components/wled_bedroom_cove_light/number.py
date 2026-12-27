@@ -14,14 +14,14 @@ from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .coordinator import Settings, SmoothLightConfigEntry
-from .entity import SmoothLightEntity
+from .coordinator import CoveLightConfigEntry, Settings
+from .entity import CoveLightEntity
 
 PARALLEL_UPDATES = 0
 
 
 @dataclass(frozen=True, kw_only=True)
-class SmoothLightNumberEntityDescription(NumberEntityDescription):
+class CoveLightNumberEntityDescription(NumberEntityDescription):
     """A number backed by one of the coordinator's settings."""
 
     value_fn: Callable[[Settings], float]
@@ -29,7 +29,7 @@ class SmoothLightNumberEntityDescription(NumberEntityDescription):
 
 
 NUMBERS = (
-    SmoothLightNumberEntityDescription(
+    CoveLightNumberEntityDescription(
         key="sunrise_duration",
         translation_key="sunrise_duration",
         device_class=NumberDeviceClass.DURATION,
@@ -42,7 +42,7 @@ NUMBERS = (
         value_fn=lambda s: s.sunrise_minutes,
         set_fn=lambda s, v: replace(s, sunrise_minutes=v),
     ),
-    SmoothLightNumberEntityDescription(
+    CoveLightNumberEntityDescription(
         key="sunrise_peak",
         translation_key="sunrise_peak",
         entity_category=EntityCategory.CONFIG,
@@ -54,7 +54,7 @@ NUMBERS = (
         value_fn=lambda s: s.sunrise_peak_pct,
         set_fn=lambda s, v: replace(s, sunrise_peak_pct=v),
     ),
-    SmoothLightNumberEntityDescription(
+    CoveLightNumberEntityDescription(
         key="maximum_brightness",
         translation_key="maximum_brightness",
         entity_category=EntityCategory.CONFIG,
@@ -66,7 +66,7 @@ NUMBERS = (
         value_fn=lambda s: s.maximum_pct,
         set_fn=lambda s, v: replace(s, maximum_pct=v),
     ),
-    SmoothLightNumberEntityDescription(
+    CoveLightNumberEntityDescription(
         key="turn_on_brightness",
         translation_key="turn_on_brightness",
         entity_category=EntityCategory.CONFIG,
@@ -83,17 +83,17 @@ NUMBERS = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: SmoothLightConfigEntry,
+    entry: CoveLightConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Add the numbers."""
-    async_add_entities(SmoothLightNumber(entry.runtime_data, d) for d in NUMBERS)
+    async_add_entities(CoveLightNumber(entry.runtime_data, d) for d in NUMBERS)
 
 
-class SmoothLightNumber(SmoothLightEntity, RestoreNumber):
+class CoveLightNumber(CoveLightEntity, RestoreNumber):
     """A setting, restored after a restart."""
 
-    entity_description: SmoothLightNumberEntityDescription
+    entity_description: CoveLightNumberEntityDescription
 
     @override
     async def async_added_to_hass(self) -> None:

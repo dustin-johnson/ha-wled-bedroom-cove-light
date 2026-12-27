@@ -1,4 +1,4 @@
-"""Diagnostics for WLED Smooth Light."""
+"""Diagnostics for WLED Bedroom Cove Light."""
 
 from dataclasses import asdict
 from typing import Any
@@ -6,14 +6,14 @@ from typing import Any
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
-from .coordinator import SmoothLightConfigEntry
+from .coordinator import CoveLightConfigEntry
 from .wled import WledError, probe
 
 TO_REDACT = {"ip", "mac", "wifi"}
 
 
 async def async_get_config_entry_diagnostics(
-    hass: HomeAssistant, entry: SmoothLightConfigEntry
+    hass: HomeAssistant, entry: CoveLightConfigEntry
 ) -> dict[str, Any]:
     """Settings, the last sunrise, and what the light reports now."""
     coordinator = entry.runtime_data

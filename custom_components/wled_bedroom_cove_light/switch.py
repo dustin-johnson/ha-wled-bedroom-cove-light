@@ -6,8 +6,8 @@ from homeassistant.components.switch import SwitchEntity, SwitchEntityDescriptio
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .coordinator import SmoothLightConfigEntry
-from .entity import SmoothLightEntity
+from .coordinator import CoveLightConfigEntry
+from .entity import CoveLightEntity
 
 PARALLEL_UPDATES = 0
 
@@ -16,14 +16,14 @@ SUNRISE = SwitchEntityDescription(key="sunrise", translation_key="sunrise")
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: SmoothLightConfigEntry,
+    entry: CoveLightConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Add the switch."""
     async_add_entities([SunriseSwitch(entry.runtime_data, SUNRISE)])
 
 
-class SunriseSwitch(SmoothLightEntity, SwitchEntity):
+class SunriseSwitch(CoveLightEntity, SwitchEntity):
     """On while a sunrise plays. Turning it off fades back to what the light showed before."""
 
     @property

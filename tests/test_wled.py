@@ -6,7 +6,7 @@ from unittest.mock import patch
 import aiohttp
 import pytest
 
-from custom_components.wled_smooth_light.wled import (
+from custom_components.wled_bedroom_cove_light.wled import (
     Problem,
     WledClient,
     WledError,

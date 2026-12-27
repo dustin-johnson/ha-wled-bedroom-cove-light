@@ -1,4 +1,4 @@
-# WLED Smooth Light
+# WLED Bedroom Cove Light
 
 A Home Assistant integration that turns a WLED **RGBW** strip into one warm white light that fades smoothly,
 whatever controls it, and plays a slow, flicker-free sunrise on it. It runs on stock WLED firmware: Home Assistant
@@ -67,12 +67,12 @@ the brightness changes. WLED fades those, since only it knows what they look lik
 ## Install
 
 **HACS (Marketplace).** Open the three-dot menu → *Custom repositories*, add
-`https://github.com/dustin-johnson/ha-wled-smooth-light` with type *Integration*, then download **WLED Smooth
-Light**. Restart Home Assistant if it asks you to.
+`https://github.com/dustin-johnson/ha-wled-bedroom-cove-light` with type *Integration*, then download
+**WLED Bedroom Cove Light**. Restart Home Assistant if it asks you to.
 
-**Manual.** Copy `custom_components/wled_smooth_light` into your `config/custom_components/` and restart.
+**Manual.** Copy `custom_components/wled_bedroom_cove_light` into your `config/custom_components/` and restart.
 
-Then go to **Settings → Devices & services → Add integration → WLED Smooth Light** and pick the light. The
+Then go to **Settings → Devices & services → Add integration → WLED Bedroom Cove Light** and pick the light. The
 integration reads the controller's settings and refuses a light without a white channel or with realtime input
 off. Any other setting that would distort what it draws becomes a repair. Settings are checked again whenever a sunrise starts, so
 a repair clears once it's fixed in WLED.
@@ -108,7 +108,7 @@ A sunrise starts in the dark. If the light is on, it fades out first.
 ## Actions
 
 ```yaml
-action: wled_smooth_light.start_sunrise
+action: wled_bedroom_cove_light.start_sunrise
 target:
   entity_id: switch.bedroom_light_sunrise
 data:
@@ -177,7 +177,7 @@ conditions:
     entity_id: light.bedroom_light
     state: "off"
 actions:
-  - action: wled_smooth_light.start_sunrise
+  - action: wled_bedroom_cove_light.start_sunrise
     target:
       entity_id: switch.bedroom_light_sunrise
     data:
@@ -210,15 +210,15 @@ stops it and restores the light. It needs Python 3.14 and `pip install aiohttp`.
 | The end of the sunrise looks too white or too cold | Auto-white is on in LED Preferences. A repair says so. |
 | The start steps visibly | *Skip gamma correction* is off in Sync Interfaces. A repair says so. |
 | The sunrise stops after a few seconds | Something else changed the light, such as an automation, or another realtime source took over. *Last sunrise* shows *interrupted*. |
-| WLED Smooth Light fails to load | The light isn't in the WLED integration. Add it there, then reload WLED Smooth Light. It finds the light by MAC address, so re-adding the WLED entry is fine. |
-| WLED Smooth Light keeps retrying setup | The controller is unreachable. It loads once the controller answers. |
+| WLED Bedroom Cove Light fails to load | The light isn't in the WLED integration. Add it there, then reload WLED Bedroom Cove Light. It finds the light by MAC address, so re-adding the WLED entry is fine. |
+| WLED Bedroom Cove Light keeps retrying setup | The controller is unreachable. It loads once the controller answers. |
 
 The integration's diagnostics download includes the settings, the last error and what the controller reports
 about itself.
 
 ## Development
 
-Under `custom_components/wled_smooth_light/`, each part has one job:
+Under `custom_components/wled_bedroom_cove_light/`, each part has one job:
 
 | File | |
 | --- | --- |

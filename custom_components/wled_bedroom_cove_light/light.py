@@ -11,8 +11,8 @@ from homeassistant.components.light import (
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .coordinator import SmoothLightConfigEntry
-from .entity import SmoothLightEntity
+from .coordinator import CoveLightConfigEntry
+from .entity import CoveLightEntity
 
 PARALLEL_UPDATES = 0
 
@@ -21,14 +21,14 @@ LIGHT = LightEntityDescription(key="light", translation_key="light", name=None)
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: SmoothLightConfigEntry,
+    entry: CoveLightConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Add the light."""
-    async_add_entities([SmoothLight(entry.runtime_data, LIGHT)])
+    async_add_entities([CoveLight(entry.runtime_data, LIGHT)])
 
 
-class SmoothLight(SmoothLightEntity, LightEntity):
+class CoveLight(CoveLightEntity, LightEntity):
     """Takes on, off or a brightness, and fades there."""
 
     _attr_color_mode = ColorMode.BRIGHTNESS

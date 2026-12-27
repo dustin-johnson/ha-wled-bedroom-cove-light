@@ -4,8 +4,8 @@ import itertools
 
 import pytest
 
-from custom_components.wled_smooth_light.picture import Segment, estimate_lux
-from custom_components.wled_smooth_light.sunrise import (
+from custom_components.wled_bedroom_cove_light.picture import Segment, estimate_lux
+from custom_components.wled_bedroom_cove_light.sunrise import (
     KEYFRAME_SETS,
     Params,
     Renderer,

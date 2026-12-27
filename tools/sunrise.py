@@ -21,18 +21,18 @@ import aiohttp
 PKG = (
     pathlib.Path(__file__).resolve().parents[1]
     / "custom_components"
-    / "wled_smooth_light"
+    / "wled_bedroom_cove_light"
 )
 _pkg = types.ModuleType(
-    "wled_smooth_light"
+    "wled_bedroom_cove_light"
 )  # the modules, without the Home Assistant __init__
 _pkg.__path__ = [str(PKG)]
-sys.modules.setdefault("wled_smooth_light", _pkg)
+sys.modules.setdefault("wled_bedroom_cove_light", _pkg)
 
-from wled_smooth_light.picture import Segment, estimate_lux  # noqa: E402
-from wled_smooth_light.player import Outcome, Player, RunSpec  # noqa: E402
-from wled_smooth_light.sunrise import Params, Renderer  # noqa: E402
-from wled_smooth_light.wled import (  # noqa: E402
+from wled_bedroom_cove_light.picture import Segment, estimate_lux  # noqa: E402
+from wled_bedroom_cove_light.player import Outcome, Player, RunSpec  # noqa: E402
+from wled_bedroom_cove_light.sunrise import Params, Renderer  # noqa: E402
+from wled_bedroom_cove_light.wled import (  # noqa: E402
     BLOCKING,
     Strip,
     WledClient,

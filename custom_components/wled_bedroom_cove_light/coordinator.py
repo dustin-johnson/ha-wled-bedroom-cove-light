@@ -59,7 +59,7 @@ from .wled import (
 
 _LOGGER = logging.getLogger(__name__)
 
-type SmoothLightConfigEntry = ConfigEntry[SmoothLightCoordinator]
+type CoveLightConfigEntry = ConfigEntry[CoveLightCoordinator]
 
 SETTING_ISSUES = tuple(
     p for p in Problem if p is not Problem.NO_WHITE
@@ -89,7 +89,7 @@ def _failure(key: str, **placeholders: str) -> UpdateFailed:
 
 
 @dataclass(frozen=True, kw_only=True)
-class SmoothLightData:
+class CoveLightData:
     """What the entities show."""
 
     level: int = 0  # drive of the white LEDs out of 255, or what would be as bright
@@ -107,12 +107,12 @@ class Settings:
     sunrise_peak_pct: float = DEFAULT_SUNRISE_PEAK_PCT
 
 
-class SmoothLightCoordinator(DataUpdateCoordinator[SmoothLightData]):
+class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
     """Fades one WLED light and plays sunrises on it, and tells the entities about it."""
 
-    config_entry: SmoothLightConfigEntry
+    config_entry: CoveLightConfigEntry
 
-    def __init__(self, hass: HomeAssistant, entry: SmoothLightConfigEntry) -> None:
+    def __init__(self, hass: HomeAssistant, entry: CoveLightConfigEntry) -> None:
         """Set up from the entry's calibration; nothing is running yet."""
         super().__init__(
             hass,
@@ -132,7 +132,7 @@ class SmoothLightCoordinator(DataUpdateCoordinator[SmoothLightData]):
         self.weights = (red, green, blue, white)
         self.settings = Settings()
         self.last_error: str | None = None
-        self.data = SmoothLightData()
+        self.data = CoveLightData()
         self.device_info = DeviceInfo(
             identifiers={(DOMAIN, self.mac)},
             entry_type=DeviceEntryType.SERVICE,
@@ -214,7 +214,7 @@ class SmoothLightCoordinator(DataUpdateCoordinator[SmoothLightData]):
         self._async_update_issues(problems)
 
     @override
-    async def _async_update_data(self) -> SmoothLightData:
+    async def _async_update_data(self) -> CoveLightData:
         """See what the light shows, unless it's being drawn on from here."""
         if self._player is None:
             strip = await self._async_strip(self._reach())

@@ -2,7 +2,7 @@ start_sunrise:
   target:
     entity:
       domain: switch
-      integration: wled_smooth_light
+      integration: wled_bedroom_cove_light
   fields:
     duration:
       selector:

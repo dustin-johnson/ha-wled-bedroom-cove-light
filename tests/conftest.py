@@ -11,7 +11,11 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 import pytest
 
-from custom_components.wled_smooth_light.wled import Strip, WledClient, gamma_table
+from custom_components.wled_bedroom_cove_light.wled import (
+    Strip,
+    WledClient,
+    gamma_table,
+)
 
 INFO = {
     "name": "Test",
@@ -225,7 +229,7 @@ def no_deprecated_api_use(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
         message
         for record in caplog.get_records("setup") + caplog.get_records("call")
         if record.levelno >= logging.WARNING
-        and "wled_smooth_light" in (message := record.getMessage())
+        and "wled_bedroom_cove_light" in (message := record.getMessage())
         and ("Detected" in message or "deprecated" in message)
     ]
     assert not reports

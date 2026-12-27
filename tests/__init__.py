@@ -1,1 +1,1 @@
-"""Tests for WLED Smooth Light."""
+"""Tests for WLED Bedroom Cove Light."""

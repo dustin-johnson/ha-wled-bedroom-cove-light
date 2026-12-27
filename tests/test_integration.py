@@ -16,11 +16,11 @@ from pytest_homeassistant.common import (
 from pytest_homeassistant.components.diagnostics import get_diagnostics_for_config_entry
 from pytest_homeassistant.typing import ClientSessionGenerator
 
-from custom_components.wled_smooth_light.const import DEFAULT_CALIBRATION, DOMAIN
-from custom_components.wled_smooth_light.picture import Segment
-from custom_components.wled_smooth_light.player import Outcome, RunSpec
-from custom_components.wled_smooth_light.sunrise import Params
-from custom_components.wled_smooth_light.wled import (
+from custom_components.wled_bedroom_cove_light.const import DEFAULT_CALIBRATION, DOMAIN
+from custom_components.wled_bedroom_cove_light.picture import Segment
+from custom_components.wled_bedroom_cove_light.player import Outcome, RunSpec
+from custom_components.wled_bedroom_cove_light.sunrise import Params
+from custom_components.wled_bedroom_cove_light.wled import (
     Problem,
     Strip,
     WledClient,
@@ -141,7 +141,9 @@ class FakePlayer:
 def players() -> Iterator[list[FakePlayer]]:
     """Every player the coordinator made."""
     FakePlayer.made = []
-    with patch("custom_components.wled_smooth_light.coordinator.Player", FakePlayer):
+    with patch(
+        "custom_components.wled_bedroom_cove_light.coordinator.Player", FakePlayer
+    ):
         yield FakePlayer.made
 
 
@@ -187,9 +189,9 @@ def probe() -> Iterator[AsyncMock]:
     """The device check, shared by the flow, setup, each start and diagnostics."""
     mock = AsyncMock(return_value=(INFO, {}, set()))
     with (
-        patch("custom_components.wled_smooth_light.config_flow.probe", mock),
-        patch("custom_components.wled_smooth_light.coordinator.probe", mock),
-        patch("custom_components.wled_smooth_light.diagnostics.probe", mock),
+        patch("custom_components.wled_bedroom_cove_light.config_flow.probe", mock),
+        patch("custom_components.wled_bedroom_cove_light.coordinator.probe", mock),
+        patch("custom_components.wled_bedroom_cove_light.diagnostics.probe", mock),
     ):
         yield mock
 
@@ -213,7 +215,7 @@ def add_wled(
 
 
 def sunrise_entry(hass: HomeAssistant) -> MockConfigEntry:
-    """A WLED Smooth Light entry, not yet set up."""
+    """A WLED Bedroom Cove Light entry, not yet set up."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         entry_id="01KSUNRISE0000000000000000",
@@ -227,7 +229,7 @@ def sunrise_entry(hass: HomeAssistant) -> MockConfigEntry:
 
 
 async def setup_entry(hass: HomeAssistant) -> MockConfigEntry:
-    """Set up WLED Smooth Light on the WLED light."""
+    """Set up WLED Bedroom Cove Light on the WLED light."""
     add_wled(hass)
     entry = sunrise_entry(hass)
     await hass.config_entries.async_setup(entry.entry_id)
@@ -486,7 +488,7 @@ async def test_switch_and_settings(
 
 
 async def test_start_action(hass: HomeAssistant, players: list[FakePlayer]) -> None:
-    """wled_smooth_light.start takes minutes and percent, defaulting to the device's settings."""
+    """wled_bedroom_cove_light.start takes minutes and percent, defaulting to the device's settings."""
     await setup_entry(hass)
     await call(hass, DOMAIN, "start_sunrise", SWITCH, duration=5, peak=50)
     assert players[-1].spec == RunSpec(duration_s=300)

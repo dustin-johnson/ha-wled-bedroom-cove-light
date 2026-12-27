@@ -2,7 +2,7 @@
   "config": {
     "step": {
       "user": {
-        "title": "WLED Smooth Light",
+        "title": "WLED Bedroom Cove Light",
         "description": "Pick a light from the WLED integration. The strip must be RGBW.",
         "data": {
           "wled_entry": "WLED device"
@@ -14,7 +14,7 @@
     },
     "error": {
       "cannot_connect": "Could not reach the WLED device.",
-      "no_white": "This light has no white channel. WLED Smooth Light drives RGBW strips.",
+      "no_white": "This light has no white channel. WLED Bedroom Cove Light drives RGBW strips.",
       "realtime_off": "Turn on Receive UDP realtime in WLED's Config → Sync Interfaces, then try again."
     },
     "abort": {
@@ -95,9 +95,9 @@
   "exceptions": {
     "already_running": { "message": "A sunrise is already running on this light." },
     "cannot_connect": { "message": "Could not reach the WLED device at {host}." },
-    "no_white": { "message": "This light has no white channel. WLED Smooth Light drives RGBW strips." },
+    "no_white": { "message": "This light has no white channel. WLED Bedroom Cove Light drives RGBW strips." },
     "realtime_off": { "message": "Receive UDP realtime is off in WLED's Config → Sync Interfaces." },
-    "wled_missing": { "message": "This light isn't in the WLED integration. Add it there, then reload WLED Smooth Light." }
+    "wled_missing": { "message": "This light isn't in the WLED integration. Add it there, then reload WLED Bedroom Cove Light." }
   },
   "services": {
     "start_sunrise": {

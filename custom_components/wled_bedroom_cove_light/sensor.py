@@ -14,22 +14,22 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.typing import StateType
 
-from .coordinator import SmoothLightConfigEntry, SmoothLightData
-from .entity import SmoothLightEntity
+from .coordinator import CoveLightConfigEntry, CoveLightData
+from .entity import CoveLightEntity
 from .player import Outcome
 
 PARALLEL_UPDATES = 0
 
 
 @dataclass(frozen=True, kw_only=True)
-class SmoothLightSensorEntityDescription(SensorEntityDescription):
+class CoveLightSensorEntityDescription(SensorEntityDescription):
     """A sensor that reads the coordinator's state."""
 
-    value_fn: Callable[[SmoothLightData], StateType]
+    value_fn: Callable[[CoveLightData], StateType]
 
 
 SENSORS = (
-    SmoothLightSensorEntityDescription(
+    CoveLightSensorEntityDescription(
         key="sunrise_progress",
         translation_key="sunrise_progress",
         native_unit_of_measurement=PERCENTAGE,
@@ -38,7 +38,7 @@ SENSORS = (
             None if d.sunrise_progress is None else round(d.sunrise_progress * 100, 1)
         ),
     ),
-    SmoothLightSensorEntityDescription(
+    CoveLightSensorEntityDescription(
         key="last_sunrise",
         translation_key="last_sunrise",
         device_class=SensorDeviceClass.ENUM,
@@ -51,17 +51,17 @@ SENSORS = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: SmoothLightConfigEntry,
+    entry: CoveLightConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Add the sensors."""
-    async_add_entities(SmoothLightSensor(entry.runtime_data, d) for d in SENSORS)
+    async_add_entities(CoveLightSensor(entry.runtime_data, d) for d in SENSORS)
 
 
-class SmoothLightSensor(SmoothLightEntity, SensorEntity):
+class CoveLightSensor(CoveLightEntity, SensorEntity):
     """A sensor that reads the coordinator's state."""
 
-    entity_description: SmoothLightSensorEntityDescription
+    entity_description: CoveLightSensorEntityDescription
 
     @property
     @override

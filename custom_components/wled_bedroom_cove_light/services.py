@@ -14,7 +14,7 @@ ATTR_PEAK = "peak"
 
 @callback
 def async_setup_services(hass: HomeAssistant) -> None:
-    """Register wled_smooth_light.start_sunrise."""
+    """Register wled_bedroom_cove_light.start_sunrise."""
     service.async_register_platform_entity_service(
         hass,
         DOMAIN,

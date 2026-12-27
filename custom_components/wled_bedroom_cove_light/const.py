@@ -1,8 +1,8 @@
-"""Constants for WLED Smooth Light."""
+"""Constants for WLED Bedroom Cove Light."""
 
 from .picture import DEFAULT_LUX
 
-DOMAIN = "wled_smooth_light"
+DOMAIN = "wled_bedroom_cove_light"
 WLED_DOMAIN = "wled"
 
 CONF_WLED_ENTRY = "wled_entry"
