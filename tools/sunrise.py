@@ -10,7 +10,6 @@ Needs Python 3.14 and aiohttp; Home Assistant is not involved.
 import argparse
 import asyncio
 from collections.abc import Awaitable, Callable
-import contextlib
 import itertools
 import pathlib
 import sys
@@ -38,11 +37,11 @@ from wled_bedroom_cove_light.wled import (  # noqa: E402
     Strip,
     WledClient,
     WledError,
-    gamma_table,
+    WledNotLive,
+    gamma_tables,
     probe,
+    udp_port,
 )
-
-BACK_S = 2.0  # after a sunrise, to fade back to what the light showed before
 
 
 def params_from(a: argparse.Namespace) -> Params:
@@ -147,6 +146,7 @@ async def cmd_stream(a: argparse.Namespace, client: WledClient) -> int:
         print(f"{'error' if problem in BLOCKING else 'warning'}: {problem}")
     if problems & BLOCKING:
         return 1
+    client.udp_port = udp_port(cfg)
     renderer: Renderer | None = None
     marks: set[int] = set()
     ended: list[Outcome] = []
@@ -164,17 +164,13 @@ async def cmd_stream(a: argparse.Namespace, client: WledClient) -> int:
                 flush=True,
             )
 
-    def end(outcome: Outcome) -> None:
-        ended.append(outcome)
-        limit.reschedule(asyncio.get_running_loop().time() + BACK_S)
-
     try:
         player = Player(
             client,
-            Strip(await client.state(), gamma_table(cfg)),
+            Strip(await client.state(), gamma_tables(cfg)),
             weights=prm.weights,
             on_progress=progress,
-            on_end=end,
+            on_end=ended.append,
         )
         player.play(
             animate,
@@ -186,10 +182,8 @@ async def cmd_stream(a: argparse.Namespace, client: WledClient) -> int:
                 hold_s=a.hold,
             ),
         )
-        with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(None) as limit:
-                await player.run()
-    except WledError as err:
+        await player.run()
+    except (WledError, WledNotLive) as err:
         print(f"{time.strftime('%H:%M:%S')} error: {err}")
         return 1
     except asyncio.CancelledError:

@@ -9,35 +9,44 @@ import pytest
 
 from custom_components.wled_bedroom_cove_light.picture import DEFAULT_LUX
 from custom_components.wled_bedroom_cove_light.wled import (
+    NO_GAMMA,
     Problem,
     Strip,
     WledClient,
     WledError,
     check_device,
     color_input_for,
-    gamma_table,
+    gamma_tables,
     probe,
+    udp_port,
 )
 
-from .conftest import GAMMA, INFO, LEVELS, FakeWled, holding
+from .conftest import GAMMA, INFO, LEVELS, STATE, FakeWled, holding, plain
 
 
-async def test_large_frames_split(wled: FakeWled) -> None:
-    """A frame over one packet's worth goes out as several, pushed on the last."""
+async def test_stream(wled: FakeWled) -> None:
+    """A frame over one packet's worth goes out as several, and the end twice."""
     client = wled.client()
     with pytest.raises(WledError, match="isn't open"):
         client.send_frame(b"")
     await client.open_stream()
-    client.send_frame(bytes(4 * 500))
-    client.send_frame(bytes(4))
+    data = bytes(i % 251 for i in range(4 * 1000))
+    client.send_frame(data)
+    client.send_frame(data[:4])
+    client.end_stream()
     client.close()
     async with asyncio.timeout(2):
-        while len(wled.packets) < 3:
+        while len(wled.packets) < 6:
             await asyncio.sleep(0.01)
-    assert [p[0] for p in wled.packets] == [0x40, 0x41, 0x41]
-    assert [p[1] for p in wled.packets] == [1, 1, 2]
-    assert [int.from_bytes(p[4:8]) for p in wled.packets] == [0, 1440, 0]
-    assert [len(p) - 10 for p in wled.packets] == [1440, 560, 4]
+    later = [bytes((5, 10)) + i.to_bytes(2) for i in (364, 728)]
+    assert wled.packets == [
+        bytes((3, 10)) + data[:1456],
+        later[0] + data[1456:2912],
+        later[1] + data[2912:],
+        bytes((3, 10)) + data[:4],
+        bytes((3, 0)),
+        bytes((3, 0)),
+    ]
 
 
 async def test_probe(wled: FakeWled) -> None:
@@ -62,12 +71,61 @@ async def test_unreachable(socket_enabled: None) -> None:
 
 def test_gamma() -> None:
     """Color gamma is found from cfg and inverted for the handoff color."""
-    assert gamma_table({"light": {"gc": {"col": 1.0, "val": 2.2}}}) is None
-    t = gamma_table({"light": {"gc": {"col": 2.2, "val": 2.2}}})
-    assert t is not None
+    assert gamma_tables({"light": {"gc": {"col": 1.0, "val": 2.2}}}) == NO_GAMMA
+    t, _ = gamma_tables({"light": {"gc": {"col": 2.2, "val": 2.2}}})
     assert t[0] == 0 and t[255] == 255 and t[128] == 56
     assert color_input_for(255, t) == 255 and t[color_input_for(56, t)] == 56
-    assert color_input_for(100, None) == 100
+    assert color_input_for(100, NO_GAMMA[0]) == 100
+
+
+def test_udp_port() -> None:
+    """It can be changed in WLED's settings."""
+    assert udp_port({}) == 21324
+    assert udp_port({"if": {"sync": {"port0": 21000}}}) == 21000
+
+
+@pytest.mark.parametrize(
+    ("color", "segment", "light", "leds"),
+    [
+        ((0, 0, 0, 255), 255, 139, (0, 0, 0, 139)),
+        ((0, 0, 0, 255), 255, 1, (0, 0, 0, 1)),
+        ((0, 0, 0, 255), 128, 255, (0, 0, 0, 127)),
+        ((0, 0, 0, 255), 40, 255, (0, 0, 0, 39)),
+        ((0, 0, 0, 200), 200, 77, (0, 0, 0, 35)),
+        ((255, 180, 0, 0), 255, 255, (255, 119, 0, 0)),
+        ((255, 180, 0, 0), 255, 100, (101, 47, 0, 0)),
+        ((200, 90, 0, 5), 255, 100, (59, 10, 0, 0)),
+        ((200, 90, 30, 20), 90, 60, (13, 2, 0, 0)),
+        ((9, 8, 7, 6), 255, 255, (0, 0, 0, 0)),
+        ((9, 60, 7, 60), 255, 30, (0, 1, 0, 1)),
+        ((255, 255, 255, 255), 255, 13, (13, 13, 13, 13)),
+        ((120, 40, 200, 90), 13, 200, (2, 0, 5, 1)),
+    ],
+)
+def test_picture(
+    color: tuple[int, ...], segment: int, light: int, leds: tuple[int, ...]
+) -> None:
+    """It's what WLED 16.0.1's own code puts on the LEDs, with these brightnesses."""
+    state = plain(*color, bri=light)
+    for seg in state["seg"]:
+        seg["bri"] = segment
+    assert Strip(state, GAMMA).picture == bytes(leds) * 8
+
+
+@pytest.mark.parametrize(
+    ("state", "ready"),
+    [
+        (plain(0, 0, 0, 20), True),
+        (plain(0, 0, 0, 20, bri=254), False),
+        (plain(0, 0, 0, 20, on=False), False),
+        ({**plain(0, 0, 0, 20), "lor": 1}, False),
+        ({**plain(0, 0, 0, 20), "nl": {"on": True}}, False),
+        ({**STATE, "on": True, "bri": 255}, False),
+    ],
+)
+def test_ready(state: dict[str, Any], ready: bool) -> None:
+    """A stream shows as it is unless WLED dims it, ignores it, or is up to something."""
+    assert Strip(state, GAMMA).ready is ready
 
 
 @pytest.mark.parametrize("level", LEVELS)

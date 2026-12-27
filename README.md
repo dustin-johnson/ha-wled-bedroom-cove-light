@@ -1,9 +1,9 @@
 # WLED Bedroom Cove Light
 
 A Home Assistant integration that turns a WLED **RGBW** strip into one warm white light that fades smoothly,
-whatever controls it, and plays a slow, flicker-free sunrise on it. It runs on stock WLED firmware: Home Assistant
-draws each frame and streams it to the controller over DDP (WLED's UDP realtime input). Nothing is flashed or
-compiled.
+whatever controls it, and plays a slow, flicker-free sunrise on it. It runs on stock WLED firmware: while the light
+changes, Home Assistant draws each frame and streams it to the controller over WLED's UDP realtime input. Once it's
+still, WLED holds it by itself. Nothing is flashed or compiled.
 
 It doesn't decide *when* the sun rises. Start a sunrise from an automation, such as
 [this one timed to an Android alarm](#timing-it-to-an-android-alarm).
@@ -16,10 +16,9 @@ this integration draws every fade itself:
 
 - **It takes a brightness, on or off, and nothing else.** A dashboard, a remote, a knob and a voice assistant all
   get the same fade.
-- **On and off spread from the middle** of each segment to its ends. Only 1% comes in from the ends, because its
-  middle stays dark.
-- **Brightness glides evenly to the eye**, and by itself: what's lit already goes to a new brightness while the
-  rest still spreads.
+- **It moves like a curtain.** More light, from off or from any brightness, comes in from the ends of each segment to
+  its middle. Less light, down to off, opens from the middle to the ends.
+- **Every pixel glides evenly to the eye** from its old brightness to the new one.
 - **There's more room at the dim end.** Equal steps of light look large when it's dim and tiny when it's bright, so
   brightness follows a curve, from the dimmest light the strip can show at 1% to the maximum at 100%. 50% is about a
   third of the light.
@@ -32,15 +31,18 @@ this integration draws every fade itself:
 - **Nothing goes above the Maximum brightness**: not the light at 100%, not a sunrise, and not what comes back
   after one. Set it once to keep the LEDs from getting too hot. A new maximum shows at once, whatever is on.
 
-WLED can flicker for a moment when it changes between its own colors and a stream, so the light is a single stream for
-as long as it's on. WLED's app then says that it's receiving live data. Choose *Override once* there to use the app,
-which has the light until the next command from Home Assistant. WLED doesn't start presets or playlists during a stream,
-only once it's overridden or over.
+Home Assistant only streams while something moves. After each change, WLED gets the result as its own colors, and a
+second or two later the stream ends. From then on nothing is sent, so a light that's on doesn't notice when Home
+Assistant restarts, and WLED's app, presets and playlists work as usual. A change made there during a fade is lost, as
+the fade goes on to its end.
 
-After each change, WLED gets the result as its own colors too, so the light stays as it is if Home Assistant stops. It's
-an ordinary solid color, except at 1%: two lit ends are WLED's *Solid Pattern* effect, for which the segment's palette,
-grouping, spacing and offset go back to their defaults. WLED's own effects keep their colors when the brightness
-changes. WLED fades those, since only it knows what they look like.
+Nothing flickers when a stream starts or ends, because WLED shows the same picture by itself at that moment. That takes
+WLED's own realtime protocol: WLED reads its packets between two pictures, while DDP or Art-Net packets come at any time
+and can mix two pictures into one.
+
+What WLED holds is an ordinary solid color, except at 1%: two lit ends are WLED's *Solid Pattern* effect, for which the
+segment's palette, grouping, spacing and offset go back to their defaults. WLED's own effects keep their colors when the
+brightness changes. WLED fades those, all pixels at once, since only it knows what they look like.
 
 The maximum is a limit for each color channel. A sunrise ends with all four of them on, so it heats the strip more
 than warm white does at the same maximum. If that's too much, lower the *Sunrise peak brightness*. What you set in
@@ -76,11 +78,13 @@ WLED itself isn't limited.
 - The light set up in Home Assistant's **WLED** integration. This integration takes the controller's address
   from it, matching by MAC address.
 - A WLED controller driving an RGBW strip. This was built on WLED 16 with a QuinLED Dig-Quad driving two
-  parallel strips. Any WLED version with DDP support (0.13 or newer) should work.
+  parallel strips. WLED 0.13 or newer should work with up to 364 pixels. More pixels need WLED 16, and the ones after
+  the first 364 may go dark for a moment when a change starts.
 - In WLED **Config → Sync Interfaces → Realtime**: *Receive UDP realtime* on and *Skip gamma correction* on
   (both are the defaults). *Use main segment only* off.
 - In WLED **Config → LED Preferences**: *Auto-calculate white channel from RGB* set to **None**.
-- UDP port 4048 from Home Assistant to the controller. Check your firewall if they're on different VLANs.
+- UDP port 21324 from Home Assistant to the controller, or whatever *UDP Port* is set to in **Sync Interfaces**.
+  Check your firewall if they're on different VLANs.
 - Each WLED segment is treated as one strip, and the sun rises in the middle of each. For two parallel strips,
   use two segments.
 
@@ -113,8 +117,8 @@ Each light gets a device named after it, such as *Bedroom Light*, with these ent
 | **Sunrise progress** (sensor) | Percent while running. |
 | **Last sunrise** (diagnostic sensor) | How the last sunrise ended: completed, stopped, interrupted or error. Errors are logged. |
 
-The settings are restored after a restart. A sunrise that's running when Home Assistant stops is stopped, and
-the light is put back as it was.
+The settings are restored after a restart. A sunrise is streamed for all of its duration, so one that's running when
+Home Assistant stops is stopped, and the light is put back as it was.
 
 A sunrise starts in the dark. If the light is on, it fades out first.
 
@@ -227,7 +231,7 @@ brightness*: `lux` lights up each channel fully, and `stream` goes up to `--peak
 
 | Symptom | Likely cause |
 | --- | --- |
-| A sunrise doesn't show, the light changes a few seconds late and without a fade, and a repair appears | UDP 4048 from Home Assistant to the controller is blocked. Allow it in your firewall. HTTP getting through doesn't mean UDP does. |
+| A sunrise doesn't show, the light changes a second or two late and without a fade, and a repair appears | UDP 21324 from Home Assistant to the controller is blocked. Allow it in your firewall. HTTP getting through doesn't mean UDP does. |
 | The end of the sunrise looks too white or too cold | Auto-white is on in LED Preferences. A repair says so. |
 | The start steps visibly | *Skip gamma correction* is off in Sync Interfaces. A repair says so. |
 | The sunrise stops after a few seconds | Something else changed the light, such as an automation, or another realtime source took over. *Last sunrise* shows *interrupted*. |
@@ -246,7 +250,7 @@ Under `custom_components/wled_bedroom_cove_light/`, each part has one job:
 | `fade.py`, `sunrise.py` | Only make pictures, from numbers. They don't know of each other, WLED or Home Assistant. |
 | `dimmer.py` | What a brightness means: a level of warm white, and which pixels show it when it's less than one level of them all. |
 | `picture.py` | What a picture is, and how bright it looks. |
-| `player.py` | The one owner of the strip while it's lit: takes it over as it is, streams pictures within the maximum brightness, tells WLED what shows, and gives way when someone else changes the light. |
+| `player.py` | The one owner of the strip while something moves: takes it over as it is, streams pictures within the maximum brightness, leaves WLED with the result, and gives way when someone else changes the light. |
 | `wled.py` | WLED's JSON API and realtime input. |
 | `coordinator.py` | What the light was asked for and what it shows, for the entities. |
 

@@ -16,13 +16,14 @@ from custom_components.wled_bedroom_cove_light.dimmer import lasting
 from custom_components.wled_bedroom_cove_light.wled import (
     Strip,
     WledClient,
-    gamma_table,
+    dimmed,
+    gamma_tables,
 )
 
 INFO = {
     "name": "Test",
     "mac": "aabbccddeeff",
-    "live": True,
+    "live": False,
     "leds": {"count": 8, "lc": 3, "rgbw": True},
 }
 OFF = [0, 0, 0, 0]
@@ -56,13 +57,11 @@ STATE: dict[str, Any] = {
         },
     ],
 }
-GAMMA = gamma_table({})
-assert GAMMA is not None
-LEVELS = lasting(set(GAMMA), 2, halved=True)
+GAMMA = gamma_tables({})
+LEVELS = lasting(set(GAMMA[0]), 2, halved=True)
 
-SHOW_S = 0.015  # WLED shows a streamed frame up to this late
-DRAW_S = 0.024  # and redraws the segments this often
-REALTIME_S = 2.5  # and waits this long for the next frame
+DRAW_S = 0.024  # WLED redraws the segments this often
+SECOND_S = 1.0  # what it takes for a second when it waits for the next frame
 
 
 def plain(*color: int, on: bool = True, bri: int = 255) -> dict[str, Any]:
@@ -118,7 +117,6 @@ class FakeWled:
         self.posts: list[dict[str, Any]] = []
         self.packets: list[bytes] = []
         self.lit: list[bytes] = []  # what the LEDs showed, RGBW
-        self.exposed: list[str] = []  # when it might have shown a wrong picture
         self.tasks: list[asyncio.Task[None]] = []  # that end before it does
         self.live = False
         self.brightness = 0
@@ -138,7 +136,7 @@ class FakeWled:
         """Show a state, as if it had been there for long."""
         self.state = copy.deepcopy(state)
         self.brightness = state["bri"] if state["on"] else 0
-        self._draw()
+        self.draw()
         self.lit = self.lit[-1:]
 
     @property
@@ -146,15 +144,26 @@ class FakeWled:
         """What the integration makes of the state."""
         return Strip(copy.deepcopy(self.state), GAMMA)
 
-    def lapse(self) -> None:
-        """Let live mode time out now, as if the last frame had been long ago."""
-        self._exit_live()
-        self._later(DRAW_S, self._draw)
+    @property
+    def frames(self) -> list[bytes]:
+        """The pictures it was sent, one in each packet."""
+        return [p[2:] for p in self.packets if p[1]]
 
-    def _expose(self, what: str) -> None:
-        """Note a change between a stream and its own colors, which it's not safe to make while lit."""
-        if self.lit and any(self.lit[-1]):
-            self.exposed.append(what)
+    @property
+    def streaming(self) -> bool:
+        """Whether it shows what it's sent, and not its own colors."""
+        return self.live and not self.state["lor"]
+
+    def lapse(self) -> None:
+        """Leave live mode, as if the last frame had been long ago: exitRealtime()."""
+        if self.timeout is not None:
+            self.timeout.cancel()
+        if self.live:
+            self.live = False
+            self.state["lor"] = 0
+            self.brightness = self.state["bri"] if self.state["on"] else 0
+            self._show()  # without drawing the segments first
+            self._later(DRAW_S, self.draw)
 
     def _later(self, delay: float, action: Callable[[], None]) -> asyncio.TimerHandle:
         timer = asyncio.get_running_loop().call_later(delay, action)
@@ -162,30 +171,32 @@ class FakeWled:
         return timer
 
     def _receive(self, data: bytes) -> None:
+        """handleNotifications(), of protocol 3 only."""
         self.packets.append(data)
-        overridden = self.state["lor"]
-        if not self.live and not overridden:  # realtimeLock()
-            self._expose("start")
-            self.pixels = bytes(32)
+        protocol, seconds = data[:2]
+        if not seconds:
+            self.lapse()
+            return
+        if not self.live and not self.state["lor"]:  # realtimeLock()
             self.brightness = self.brightness or self.state["bri"]
         self.live = True
-        if not overridden:
-            self.pixels = data[10:]
         if self.timeout is not None:
             self.timeout.cancel()
-        self.timeout = self._later(REALTIME_S, self.lapse)
-        self._later(SHOW_S, self._show)
+        self.timeout = self._later(seconds * SECOND_S, self.lapse)
+        if self.streaming and protocol == 3:
+            self.pixels = data[2:]
+            self._show()
 
     def _show(self) -> None:
         """WS2812FX::show(): the stream while live, else the segments as last drawn."""
-        assert GAMMA is not None
-        streaming = self.live and not self.state["lor"]
-        pixels = self.pixels if streaming else [GAMMA[v] for v in self.drawn]
-        self.lit.append(bytes(round(v * self.brightness / 255) for v in pixels))
+        own = bytes(GAMMA[0][v] for v in self.drawn)
+        pixels = self.pixels if self.streaming else own
+        colors = itertools.batched(pixels, 4, strict=True)
+        self.lit.append(b"".join(dimmed(bytes(c), self.brightness) for c in colors))
 
-    def _draw(self) -> None:
+    def draw(self) -> None:
         """WS2812FX::service(), which WLED skips during a stream."""
-        if self.live and not self.state["lor"]:
+        if self.streaming:
             return
         for seg in self.state["seg"]:
             if not seg.get("frz"):
@@ -196,16 +207,8 @@ class FakeWled:
         start, stop = 4 * seg["start"], 4 * seg["stop"]
         self.drawn = self.drawn[:start] + pixels + self.drawn[stop:]
 
-    def _exit_live(self) -> None:
-        """exitRealtime(), which shows the segments without redrawing them first."""
-        if self.live:
-            self.live = False
-            self.state["lor"] = 0
-            self.brightness = self.state["bri"] if self.state["on"] else 0
-            self._show()
-
     async def _info(self, _: web.Request) -> web.Response:
-        return web.json_response(self.info)
+        return web.json_response({**self.info, "live": self.live})
 
     async def _state(self, _: web.Request) -> web.Response:
         return web.json_response(self.state)
@@ -218,15 +221,9 @@ class FakeWled:
     async def _post(self, request: web.Request) -> web.Response:
         body = await request.json()
         self.posts.append(body)
-        if self.live and body.get("live") is False and body.get("on", True):
-            self._expose("end")
-        elif self.live and self.state["lor"] and body.get("lor") == 0:
-            self._expose("back")
         for k in ("on", "bri", "lor", "nl"):
             if k in body:
                 self.state[k] = body[k]
-        if body.get("live") is False:
-            self._exit_live()
         for seg in body.get("seg", []):
             update(self.state, [seg])
             if "i" in seg:  # single pixels, on a cleared and frozen segment
@@ -239,7 +236,7 @@ class FakeWled:
                 self._fill(target, b"".join(pixels))
         if body.keys() & {"on", "bri", "seg"}:
             self.brightness = self.state["bri"] if self.state["on"] else 0
-        self._later(DRAW_S, self._draw)
+        self._later(DRAW_S, self.draw)
         return web.json_response({"success": True})
 
     async def start(self) -> None:
@@ -256,7 +253,7 @@ class FakeWled:
             self.session,
             "127.0.0.1",
             http_port=self.server.port or 0,
-            ddp_port=self.udp.get_extra_info("sockname")[1],
+            udp_port=self.udp.get_extra_info("sockname")[1],
             timeout=timeout,
         )
 

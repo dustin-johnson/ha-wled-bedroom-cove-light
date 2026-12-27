@@ -17,7 +17,7 @@ from pytest_homeassistant.components.diagnostics import get_diagnostics_for_conf
 from pytest_homeassistant.typing import ClientSessionGenerator
 
 from custom_components.wled_bedroom_cove_light.const import DEFAULT_CALIBRATION, DOMAIN
-from custom_components.wled_bedroom_cove_light.dimmer import Scale
+from custom_components.wled_bedroom_cove_light.dimmer import Scale, closest
 from custom_components.wled_bedroom_cove_light.picture import DEFAULT_LUX, Segment
 from custom_components.wled_bedroom_cove_light.player import Outcome, RunSpec
 from custom_components.wled_bedroom_cove_light.sunrise import Params
@@ -290,6 +290,11 @@ def level(brightness: int, maximum: float = 100) -> float:
     return Scale(LEVELS, 2.55 * maximum).level(brightness)
 
 
+def peak(percent: float, maximum: float = 255) -> float:
+    """The end of a sunrise, as a share of the maximum that WLED can show."""
+    return closest(maximum * percent / 100, LEVELS) / maximum
+
+
 async def look(hass: HomeAssistant, seconds: float = 40) -> None:
     """Let the coordinator look at the light again."""
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=seconds))
@@ -495,9 +500,8 @@ async def test_switch_and_settings(
     [player] = players
     assert player.client.host == HOST
     assert player.spec == RunSpec(duration_s=1200)
-    assert player.params.peak == 0.8 and player.params.weights == tuple(
-        DEFAULT_CALIBRATION.values()
-    )
+    assert player.params.peak == peak(80)
+    assert player.params.weights == tuple(DEFAULT_CALIBRATION.values())
     assert state(hass, SWITCH) == "on" and state(hass, PROGRESS) == "0.0"
     player.progress(0.5, 11.4)
     assert state(hass, PROGRESS) == "50.0"
@@ -521,12 +525,12 @@ async def test_start_action(hass: HomeAssistant, players: list[FakePlayer]) -> N
     await setup_entry(hass)
     await call(hass, DOMAIN, "start_sunrise", SWITCH, duration=5, peak=50)
     assert players[-1].spec == RunSpec(duration_s=300)
-    assert players[-1].params.peak == 0.5
+    assert players[-1].params.peak == peak(50)
     await finish(hass, players[-1])
     assert state(hass, OUTCOME) == "completed"
     await call(hass, DOMAIN, "start_sunrise", SWITCH)
     assert players[-1].spec == RunSpec(duration_s=900)
-    assert players[-1].params.peak == 0.8
+    assert players[-1].params.peak == peak(80)
 
 
 async def test_preview(hass: HomeAssistant, players: list[FakePlayer]) -> None:
@@ -601,9 +605,10 @@ async def test_setup_checks_the_light(hass: HomeAssistant, probe: AsyncMock) -> 
 
 
 async def test_blocked_stream_raises_a_repair(
-    hass: HomeAssistant, players: list[FakePlayer]
+    hass: HomeAssistant, players: list[FakePlayer], probe: AsyncMock
 ) -> None:
     """A stream that never arrives raises a repair, cleared by one that does, and by removing the entry."""
+    probe.return_value = (INFO, {"if": {"sync": {"port0": 21000}}}, set())
     entry = await setup_entry(hass)
     issues = ir.async_get(hass)
     issue_id = f"stream_blocked_{entry.entry_id}"
@@ -613,6 +618,7 @@ async def test_blocked_stream_raises_a_repair(
     assert issue is not None and issue.translation_placeholders == {
         "name": "Bedroom",
         "host": HOST,
+        "port": "21000",
     }
     assert (
         state(hass, OUTCOME) == "error" and entry.runtime_data.last_error == "blocked"
@@ -676,6 +682,22 @@ async def test_follows_the_wled_integration(
     await hass.config_entries.async_reload(entry.entry_id)
     await call(hass, DOMAIN, "start_sunrise", SWITCH)
     assert players[-1].client.host == "wled-new.local"
+
+
+async def test_streams_to_the_port_that_wled_has(
+    hass: HomeAssistant, players: list[FakePlayer], probe: AsyncMock
+) -> None:
+    """It's in the settings, which are read at setup and before each sunrise."""
+    for port in (21000, 22000):
+        probe.return_value = (INFO, {"if": {"sync": {"port0": port}}}, set())
+        if not players:
+            await setup_entry(hass)
+            await call(hass, "light", "turn_on", LIGHT)
+        else:
+            await call(hass, DOMAIN, "start_sunrise", SWITCH)
+        assert players[-1].client.udp_port == port
+        players[-1].finish(Outcome.COMPLETED)
+        await end(hass, players[-1])
 
 
 async def test_wled_gone_while_loaded(
@@ -843,7 +865,7 @@ async def test_light_during_a_sunrise(
         ),
         ("turn_on", {"brightness": 3}, {"bri": 1, "tt": 7, "bs": 0}, 3),
         ("turn_off", {}, {"on": False, "tt": 14, "bs": 0}, None),
-        ("turn_on", {}, {"on": True, "bri": 255, "tt": 7, "bs": 5}, 255),
+        ("turn_on", {}, {"on": True, "bri": 255, "tt": 7, "bs": 4}, 255),
     ],
 )
 async def test_effects_are_faded_by_wled(
@@ -872,6 +894,17 @@ async def test_effects_are_faded_by_wled(
     light.state["on"] = light.deaf = True
     with pytest.raises(HomeAssistantError, match="Could not reach the WLED device"):
         await call(hass, "light", service, LIGHT, **data)
+
+
+async def test_warm_white_replaces_a_brighter_effect(
+    hass: HomeAssistant, light: FakeLight
+) -> None:
+    """Like any decrease, that starts in the middle."""
+    light.state = {**STATE, "on": True}
+    await setup_entry(hass)
+    await call(hass, "number", "set_value", USUAL, value=20)
+    await call(hass, "light", "turn_on", LIGHT)
+    assert {"tt": 7, "bs": 5}.items() <= light.posts[-1].items()
 
 
 async def test_light_follows_wled(
@@ -922,6 +955,12 @@ async def test_light_follows_wled(
     await end(hass, players[-1])
     assert shown(hass) is None
 
+    asked = light.asked
+    await hass.async_stop(force=True)
+    hass.states.async_set(main, "on")
+    await look(hass, 2)
+    assert light.asked == asked
+
 
 async def test_light_that_cannot_be_reached(
     hass: HomeAssistant, players: list[FakePlayer], light: FakeLight
@@ -956,7 +995,7 @@ async def test_new_maximum_shows_at_once(
     assert len(player.fades) == 2 and abs(player.fades[-1] - 153) <= 1
     assert player.limits == [player.fades[-1]]
     assert shown(hass) == 255
-    light.state = plain(0, 0, 0, 255, bri=player.fades[-1])
+    light.state = holding(player.fades[-1])
     await end(hass, player)
     assert shown(hass) == 255
 
@@ -988,7 +1027,7 @@ async def test_new_maximum_during_and_after_a_sunrise(
     await configure(hass, 80, 68)
     await call(hass, DOMAIN, "start_sunrise", SWITCH)
     [player] = players
-    assert player.kw["maximum"] == 205 and player.params.peak == 0.8
+    assert player.kw["maximum"] == 205 and player.params.peak == peak(80, 205)
     player.progress(0.8, 101.5)
     assert shown(hass) == 161
     await call(hass, "number", "set_value", MAXIMUM, value=40)

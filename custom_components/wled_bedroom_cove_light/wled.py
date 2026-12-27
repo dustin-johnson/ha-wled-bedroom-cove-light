@@ -1,4 +1,4 @@
-"""A stock WLED device: its JSON API, its DDP realtime input, and the settings that affect streamed color."""
+"""A stock WLED device: its JSON API, its realtime input, and the settings that affect streamed color."""
 
 import asyncio
 from enum import StrEnum
@@ -11,20 +11,27 @@ from yarl import URL
 from .dimmer import closest, lasting, warm, warm_level
 from .picture import Rgbw, Segment, level_of
 
-DDP_PORT = 4048
-DDP_MAX_DATA = 1440  # 360 RGBW pixels per packet
+UDP_PORT = 21324
+DRGBW = 3  # packet: timeout in seconds, RGBW pixels
+DNRGBW = 5  # the same from any pixel on, since WLED 16
+MAX_DATA = 4 * 364  # of the 1460 bytes that WLED reads
+STREAM_S = 10  # how long WLED waits for the next frame
+INWARDS, OUTWARDS = 4, 5  # blending styles
 BLACK = [0, 0, 0, 0]
 PATTERN = 83  # effect Solid Pattern: sx + 1 pixels in the first color, ix + 1 in the second, ...
 PATTERN_MAX = 256
 
 type Json = dict[str, Any]
+type Gamma = tuple[list[int], list[int]]
+
+NO_GAMMA: Gamma = (list(range(256)), list(range(256)))
 
 
 class WledError(Exception):
     """The WLED device could not be reached."""
 
 
-class WledNotLive(WledError):
+class WledNotLive(Exception):
     """HTTP works, but the realtime stream never reaches the device."""
 
 
@@ -42,7 +49,11 @@ BLOCKING = frozenset({Problem.NO_WHITE, Problem.REALTIME_OFF})
 
 
 class WledClient:
-    """WLED's JSON API over HTTP, and its DDP realtime input over UDP."""
+    """WLED's JSON API over HTTP, and its own realtime protocol over UDP.
+
+    WLED takes these packets while it isn't drawing, so a stream starts and ends with a whole
+    picture. DDP packets come in between, and the first one can tear a picture.
+    """
 
     def __init__(
         self,
@@ -50,17 +61,16 @@ class WledClient:
         host: str,
         *,
         http_port: int = 80,
-        ddp_port: int = DDP_PORT,
+        udp_port: int = UDP_PORT,
         timeout: float = 5.0,
     ) -> None:
         """Talk to the device at `host` through `session`."""
         self.host = host
-        self.ddp_port = ddp_port
+        self.udp_port = udp_port
         self._session = session
         self._base = URL.build(scheme="http", host=host, port=http_port)
         self._timeout = timeout
         self._transport: asyncio.DatagramTransport | None = None
-        self._seq = 0
 
     async def _request(
         self, path: str, body: Json | None = None, timeout: float | None = None
@@ -95,32 +105,32 @@ class WledClient:
         await self._request("/json/state", body, timeout)
 
     async def open_stream(self) -> None:
-        """Open the UDP endpoint that send_frame uses."""
+        """Open the UDP endpoint that send_frame and end_stream use."""
         if self._transport is None:
             loop = asyncio.get_running_loop()
             try:
                 self._transport, _ = await loop.create_datagram_endpoint(
-                    asyncio.DatagramProtocol, remote_addr=(self.host, self.ddp_port)
+                    asyncio.DatagramProtocol, remote_addr=(self.host, self.udp_port)
                 )
             except OSError as err:
                 raise WledError(f"{self.host}: {err!r}") from err
 
-    def send_frame(self, data: bytes) -> None:
-        """Send RGBW bytes for pixels 0..n-1 as one DDP frame, split into packets."""
+    def _send(self, packet: bytes) -> None:
         if self._transport is None:
             raise WledError(f"{self.host}: the stream isn't open")
-        self._seq = self._seq % 15 + 1
-        for off in range(0, len(data), DDP_MAX_DATA):
-            chunk = data[off : off + DDP_MAX_DATA]
-            flags = (
-                0x41 if off + DDP_MAX_DATA >= len(data) else 0x40
-            )  # v1, push on the last packet
-            header = (
-                bytes((flags, self._seq, 0x1B, 0x01))
-                + off.to_bytes(4)
-                + len(chunk).to_bytes(2)
-            )
-            self._transport.sendto(header + chunk)
+        self._transport.sendto(packet)
+
+    def send_frame(self, data: bytes) -> None:
+        """Have WLED show RGBW bytes for pixels 0..n-1 as they are, instead of its own colors."""
+        self._send(bytes((DRGBW, STREAM_S)) + data[:MAX_DATA])
+        for off in range(MAX_DATA, len(data), MAX_DATA):
+            header = bytes((DNRGBW, STREAM_S)) + (off // 4).to_bytes(2)
+            self._send(header + data[off : off + MAX_DATA])
+
+    def end_stream(self) -> None:
+        """Have WLED show its own colors again."""
+        for _ in range(2):  # in case one gets lost
+            self._send(bytes((DRGBW, 0)))
 
     def close(self) -> None:
         """Close the UDP endpoint."""
@@ -129,21 +139,39 @@ class WledClient:
             self._transport = None
 
 
-def gamma_table(cfg: Json) -> list[int] | None:
-    """WLED's color gamma table, or None if color gamma is off (cfg.cpp, colors.cpp)."""
+def gamma_tables(cfg: Json) -> Gamma:
+    """WLED's table for colors, and the inverse one for the brightness of a segment (cfg.cpp, colors.cpp)."""
     gc = cfg.get("light", {}).get("gc", {})
     val = float(gc.get("val", 2.2))
     col = float(gc.get("col", val))
     if col == 1.0 or val < 0.1 or val > 3.0:
-        return None
-    return [int((i / 255) ** val * 255 + 0.5) for i in range(256)]
+        return NO_GAMMA
+    return (
+        [int((i / 255) ** val * 255 + 0.5) for i in range(256)],
+        [int((max(0.0, i - 0.5) / 255) ** (1 / val) * 255 + 0.5) for i in range(256)],
+    )
 
 
-def color_input_for(level: int, table: list[int] | None) -> int:
+def udp_port(cfg: Json) -> int:
+    """Where the device listens for its own realtime protocol."""
+    return int(cfg.get("if", {}).get("sync", {}).get("port0", UDP_PORT))
+
+
+def color_input_for(level: int, table: list[int]) -> int:
     """Color value that WLED's gamma turns into `level`, or the closest it can reach."""
-    if table is None or not level:
-        return level
-    return min(range(256), key=lambda x: (abs(table[x] - level), -x))
+    return min(range(256), key=lambda x: (abs(table[x] - level), -x)) if level else 0
+
+
+def dimmed(color: bytes, bri: int) -> bytes:
+    """What the LEDs get of a color: color_fade() in WLED's colors.cpp."""
+    if bri == 255:
+        return color
+    *rgb, white = color
+    kept = (*(v > max(rgb) // 4 + 1 for v in rgb), white > 0)
+    return bytes(
+        (v * bri + 127) // 256 | (k and bri > 0)
+        for v, k in zip(color, kept, strict=True)
+    )
 
 
 def _dark_middle(seg: Json) -> tuple[int, int] | None:
@@ -162,18 +190,18 @@ def _dark_middle(seg: Json) -> tuple[int, int] | None:
 class Strip:
     """What WLED shows by itself, and the states that make it show plain colors or a half lit strip."""
 
-    def __init__(self, state: Json, gamma: list[int] | None) -> None:
-        """Read /json/state; `gamma` is the device's color gamma table."""
+    def __init__(self, state: Json, gamma: Gamma) -> None:
+        """Read /json/state, given the device's gamma tables."""
         segs = [s for s in state.get("seg", []) if s.get("stop", 0) > s.get("start", 0)]
         if not segs:
             raise WledError("the light has no segments")
-        self._gamma = gamma
+        self._gamma, self._opacity = gamma
         self.segments = {
             s["id"]: Segment(s["start"], s["stop"] - s["start"]) for s in segs
         }
         last = segs[-1]["stop"] - segs[-1]["start"]
         self.levels = lasting(  # of warm white that WLED can show
-            set(gamma or range(256)), len(segs), halved=3 <= last <= 2 * PATTERN_MAX
+            set(self._gamma), len(segs), halved=3 <= last <= 2 * PATTERN_MAX
         )
         self.saved: Json = {k: state[k] for k in ("on", "bri", "seg")}
         self.bri: int = state["bri"] if state["on"] else 0
@@ -182,26 +210,27 @@ class Strip:
         self.effect = any(
             s.get("frz") or (s.get("fx") and not _dark_middle(s)) for s in lit
         )
-        picture = bytearray(4 * max(s["stop"] for s in segs))
+        busy = self.effect or state.get("lor") or state.get("nl", {}).get("on")
+        self.ready = self.bri == 255 and not busy  # to show a stream as it is
+        raw = bytearray(4 * max(s["stop"] for s in segs))
         if not self.effect:
             for s in lit:
                 start, stop = 4 * s["start"], 4 * s["stop"]
-                color = self._shown(s["col"][0], s.get("bri", 255))
-                picture[start:stop] = color * (s["stop"] - s["start"])
+                color = self._undimmed(s["col"][0], s.get("bri", 255))
+                raw[start:stop] = color * (s["stop"] - s["start"])
                 if middle := _dark_middle(s):
                     start, stop = middle
-                    picture[4 * start : 4 * stop] = bytes(4 * (stop - start))
-        self.picture = bytes(picture)  # RGBW as the LEDs get it
+                    raw[4 * start : 4 * stop] = bytes(4 * (stop - start))
+        self.raw = bytes(raw)  # RGBW of a stream that would look the same
+        self.picture = b"".join(  # RGBW as the LEDs get it
+            dimmed(bytes(color), self.bri)
+            for color in itertools.batched(raw, 4, strict=True)
+        )
 
-    def now(self, state: Json) -> Strip:
-        """The same strip, from a newer /json/state."""
-        return Strip(state, self._gamma)
-
-    def _shown(self, color: list[int], bri: int) -> bytes:
-        levels = [round(v * bri / 255) for v in (*color, 0)[:4]]
-        if self._gamma is not None:
-            levels = [self._gamma[v] for v in levels]
-        return bytes(round(v * self.bri / 255) for v in levels)
+    def _undimmed(self, color: list[int], bri: int) -> bytes:
+        """The color of a segment, before the brightness of the whole light."""
+        opacity = self._opacity[bri] + 1
+        return bytes(self._gamma[v * opacity // 256] for v in (*color, 0)[:4])
 
     def level(self, weights: Rgbw) -> float:
         """The level of warm white that's as bright, or the brightness of an effect."""
@@ -233,22 +262,13 @@ class Strip:
             "seg": [*segments, *({"id": i, "frz": False} for i in self.segments)],
         }
 
-    def shows(self, picture: bytes) -> bool:
-        """Whether it has the colors of a picture."""
-        return self.colors(self.picture) == self.colors(picture)
-
-    def bri_within(self, maximum: float) -> int:
-        """Its brightness, or less if any channel gets more than the maximum."""
-        most = self.bri if self.effect else max(self.picture)
-        return round(self.bri * min(1.0, maximum / most))
-
     def white(self, level: float) -> Json:
         """The state that shows warm white at a level."""
         return self.colors(warm(self.segments.values(), level, len(self.picture)))
 
     def off(self, level: float) -> Json:
-        """The state that's off, ends the stream, and turns on as warm white at a level."""
-        return {**self.white(level), "on": False, "live": False}
+        """The state that's off, and turns on as warm white at a level."""
+        return {**self.white(level), "on": False}
 
     def _segment(self, i: int, picture: bytes) -> Json:
         pixels = list(itertools.batched(picture, 4, strict=True))
@@ -260,7 +280,7 @@ class Strip:
             "bri": 255,
             "fx": 0,
             "col": [color, BLACK, BLACK],
-            "i": [0, length, color],  # since WLED draws no effects during a stream
+            "i": [0, length, color],  # what shows first when a stream ends
         }
         if any(color) and dark:
             ends = (length - dark) // 2
@@ -279,7 +299,7 @@ def check_device(info: Json, cfg: Json) -> set[Problem]:
     live = cfg.get("if", {}).get("live", {})
     if not live.get("en", True):
         problems.add(Problem.REALTIME_OFF)
-    if not live.get("no-gc", True) and gamma_table(cfg) is not None:
+    if not live.get("no-gc", True) and gamma_tables(cfg) != NO_GAMMA:
         problems.add(Problem.GAMMA_APPLIED)
     if live.get("mso"):
         problems.add(Problem.MAIN_SEGMENT_ONLY)

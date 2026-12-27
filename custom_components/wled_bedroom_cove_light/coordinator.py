@@ -40,19 +40,25 @@ from .const import (
     ISSUE_STREAM_BLOCKED,
     WLED_DOMAIN,
 )
-from .dimmer import Scale
+from .dimmer import Scale, closest
 from .player import Outcome, Player, RunSpec
 from .sunrise import Params, Renderer
 from .wled import (
     BLOCKING,
+    INWARDS,
+    NO_GAMMA,
+    OUTWARDS,
+    UDP_PORT,
+    Gamma,
     Json,
     Problem,
     Strip,
     WledClient,
     WledError,
     WledNotLive,
-    gamma_table,
+    gamma_tables,
     probe,
+    udp_port,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -137,7 +143,8 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
             translation_key="light",
             translation_placeholders={"name": entry.title},
         )
-        self._gamma: list[int] | None = None
+        self._gamma: Gamma = NO_GAMMA
+        self._port = UDP_PORT
         self._levels = [0.0, 1.0]  # of warm white that the light can show
         self._asked = (0, 0.0)  # brightness it was last set to, and the level for that
         self._player: Player | None = None
@@ -180,7 +187,8 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
 
     def client(self, host: str) -> WledClient:
         """A client for the light, on Home Assistant's shared HTTP session."""
-        return WledClient(async_get_clientsession(self.hass), host)
+        session = async_get_clientsession(self.hass)
+        return WledClient(session, host, udp_port=self._port)
 
     def _reach(self) -> WledClient:
         if (host := self.host) is None:
@@ -209,8 +217,11 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
             raise ConfigEntryError(
                 translation_domain=DOMAIN, translation_key=Problem.NO_WHITE
             )
-        self._gamma = gamma_table(cfg)
+        self._learn(cfg)
         self._async_update_issues(problems)
+
+    def _learn(self, cfg: Json) -> None:
+        self._gamma, self._port = gamma_tables(cfg), udp_port(cfg)
 
     @override
     async def _async_update_data(self) -> CoveLightData:
@@ -252,6 +263,7 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
         if self._drawing is not None:
             self._drawing.cancel()
             await asyncio.wait([self._drawing])
+        await self.async_shutdown()
 
     async def async_set(self, settings: Settings) -> None:
         """Change the settings; what shows keeps its brightness, so a new maximum shows at once."""
@@ -321,7 +333,8 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
         if brightness is None:
             brightness = self._usual
             level = self._level(brightness)
-            state = {**strip.white(level), "tt": 7, "bs": 5}
+            style = INWARDS if level > strip.bri else OUTWARDS
+            state = {**strip.white(level), "tt": 7, "bs": style}
         elif brightness:
             level = max(1, round(self._level(brightness)))
             state = {"bri": level, "tt": 7, "bs": 0}
@@ -357,12 +370,15 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
                 raise HomeAssistantError(
                     translation_domain=DOMAIN, translation_key=blocking[0]
                 )
-            self._gamma = gamma_table(cfg)
+            self._learn(cfg)
             if (player := self._player) is None:
+                client = self._reach()
                 player = self._new_player(client, await self._async_strip(client))
             peak = self.settings.sunrise_peak_pct if peak_pct is None else peak_pct
+            maximum = self._level(255)
+            share = closest(maximum * peak / 100, self._levels) / maximum
             player.play(
-                partial(Renderer, Params(peak=peak / 100, weights=self.weights)),
+                partial(Renderer, Params(peak=share, weights=self.weights)),
                 RunSpec(duration_s=duration_s, hold_s=hold_s),
             )
             self.async_set_updated_data(
@@ -419,6 +435,7 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
                 translation_placeholders={
                     "name": self.config_entry.title,
                     "host": player.client.host,
+                    "port": str(player.client.udp_port),
                 },
             )
         except WledError as err:
@@ -429,7 +446,7 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
             self._player = self._drawing = None
         await self.async_refresh()
 
-    def _failed(self, err: WledError) -> None:
+    def _failed(self, err: WledError | WledNotLive) -> None:
         self.last_error = str(err)
         _LOGGER.warning("%s: %s", self.name, err)
 

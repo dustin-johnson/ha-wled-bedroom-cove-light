@@ -1,13 +1,12 @@
-"""Tests for the pictures of a warm white fade."""
+"""Tests for the pictures of a fade."""
 
 import itertools
-import math
 import random
 
 import pytest
 
 from custom_components.wled_bedroom_cove_light.dimmer import warm
-from custom_components.wled_bedroom_cove_light.fade import OFF_S, Fade, Glide
+from custom_components.wled_bedroom_cove_light.fade import SWEEP_S, Fade, Glide
 from custom_components.wled_bedroom_cove_light.picture import (
     DEFAULT_LUX,
     Segment,
@@ -34,6 +33,11 @@ def sunrise(progress: float) -> bytes:
     return Renderer(Params(peak=0.8), SEGMENTS).frame(progress, 204)
 
 
+def light(picture: bytes) -> float:
+    """How bright a picture is."""
+    return level_of(picture, SEGMENTS, DEFAULT_LUX)
+
+
 def film(
     fade: Fade, *asks: tuple[float, float], seconds: float = 3.0
 ) -> list[list[int]]:
@@ -54,24 +58,72 @@ def film(
     return pictures
 
 
-def test_on_spreads_from_the_middle() -> None:
-    """Turning on lights the middle of each segment first, and no pixel ever dims."""
-    pictures = film(fade(bytes(4 * 82)), (0, 139))
-    halfway = pictures[20]
-    assert min(halfway[20], halfway[61]) > 30 and halfway[0] == halfway[81] == 0
-    assert pictures[0] == [0] * 82 and pictures[-1] == [139] * 82
+def steps(pictures: list[list[int]]) -> list[int]:
+    """How many pixels change from one tick to the next."""
+    return [
+        sum(a != b for a, b in zip(before, after, strict=True))
+        for before, after in itertools.pairwise(pictures)
+    ]
+
+
+def halves(picture: list[int]) -> list[list[int]]:
+    """Each half of each strip, from the middle to the end."""
+    return [
+        half
+        for s in (0, 41)
+        for half in (picture[s + 20 :: -1][:21], picture[s + 20 : s + 41])
+    ]
+
+
+def is_curtain(picture: list[int]) -> bool:
+    """Whether every strip is the brighter the closer to its ends, but for rounding."""
+    return all(b >= a - 1 for h in halves(picture) for a, b in itertools.pairwise(h))
+
+
+def arrivals(pictures: list[list[int]], value: float) -> list[int]:
+    """When each pixel of the first half of a strip crosses a value, from the middle to the end."""
+    start = pictures[0][0]
+    return [
+        next(t for t, p in enumerate(pictures) if (p[i] > value) != (start > value))
+        for i in range(20, -1, -1)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("start", "goal"), [(0, 139), (0, 3), (3, 5), (20, 60), (45, 50), (60, 204)]
+)
+def test_more_light_comes_in_from_the_ends(start: int, goal: int) -> None:
+    """Any increase reaches the ends of each segment first and its middle last."""
+    pictures = film(fade(white(start)), (0, goal))
+    assert pictures[0] == [start] * 82 and pictures[-1] == [goal] * 82
+    assert all(is_curtain(p) for p in pictures)
+    when = arrivals(pictures, (start + goal) / 2)
+    assert when[0] - when[-1] == pytest.approx(SWEEP_S / TICK, abs=5)
     for before, after in itertools.pairwise(pictures):
         assert all(a <= b for a, b in zip(before, after, strict=True))
 
 
-def test_off_spreads_from_the_middle_and_dims() -> None:
-    """Turning off darkens the middle first, while the rest dims along."""
-    pictures = film(fade(white(139)), (0, 0))
-    halfway = pictures[25]
-    assert halfway[20] == halfway[61] == 0 and 10 < halfway[0] < 60
-    assert pictures[-1] == [0] * 82
+@pytest.mark.parametrize(
+    ("start", "goal"), [(139, 0), (3, 0), (5, 3), (60, 20), (50, 45), (204, 60)]
+)
+def test_less_light_opens_from_the_middle(start: int, goal: int) -> None:
+    """Any decrease reaches the middle of each segment first and its ends last."""
+    pictures = film(fade(white(start)), (0, goal))
+    assert pictures[0] == [start] * 82 and pictures[-1] == [goal] * 82
+    assert all(is_curtain(p) for p in pictures)
+    when = arrivals(pictures, (start + goal) / 2)
+    assert when[-1] - when[0] == pytest.approx(SWEEP_S / TICK, abs=5)
     for before, after in itertools.pairwise(pictures):
         assert all(a >= b for a, b in zip(before, after, strict=True))
+
+
+def test_it_starts_at_once() -> None:
+    """Whatever the change, something moves within about a tenth of a second, and nothing after two."""
+    levels = (0, 0.25, 0.5, 1, 1.5, 3, 20, 204)
+    for start, goal in itertools.permutations(levels, 2):
+        pictures = film(fade(white(start)), (0, goal))
+        assert any(steps(pictures)[:6]), (start, goal)
+        assert not any(steps(pictures)[102:]), (start, goal)
 
 
 def lit(picture: list[int]) -> tuple[list[int], list[int]]:
@@ -82,18 +134,12 @@ def lit(picture: list[int]) -> tuple[list[int], list[int]]:
     return first, last
 
 
-def steps(pictures: list[list[int]]) -> list[int]:
-    """How many pixels change from one tick to the next."""
-    return [
-        sum(a != b for a, b in zip(before, after, strict=True))
-        for before, after in itertools.pairwise(pictures)
-    ]
-
-
 @pytest.mark.parametrize(
     ("start", "goal"),
     [
         (0, 0.25),
+        (0, 0.5),
+        (0, 1),
         (0.25, 0.5),
         (0.5, 1),
         (1, 0.5),
@@ -104,7 +150,7 @@ def steps(pictures: list[list[int]]) -> list[int]:
     ],
 )
 def test_dimmest_steps_open_and_close_from_the_ends(start: float, goal: float) -> None:
-    """Like curtains: the middle is dark first and lit last, one strip after the other."""
+    """Like curtains: the middle is dark first and lit last, and one strip follows the other."""
     pictures = film(fade(white(start)), (0, goal))
     assert pictures[0] == list(white(start)[3::4])
     assert pictures[-1] == list(white(goal)[3::4])
@@ -114,9 +160,8 @@ def test_dimmest_steps_open_and_close_from_the_ends(start: float, goal: float) -
             assert [*map(abs, strip)] == [
                 abs(i) for i in range(-20, 21) if abs(i) > (dark - 1) / 2
             ]
-        assert not lit(picture)[0] or len(lit(picture)[1]) > 20
+        assert len(lit(picture)[0]) <= len(lit(picture)[1])
     assert max(steps(pictures)) <= 8
-    assert any(steps(pictures)[:10]) and not any(steps(pictures)[65:])
 
 
 def test_the_lowest_step_ends_gently() -> None:
@@ -126,31 +171,7 @@ def test_the_lowest_step_ends_gently() -> None:
     change.aim(0.25, 0.0)
     pictures = [list(change.frame(tick * TICK)[3::4]) for tick in range(80)]
     changed = [n for n in steps(pictures) if n]
-    assert sum(changed) == 66 and max(changed) <= 4 and changed[-6:] == [2] * 6
-
-
-@pytest.mark.parametrize("goal", [0.5, 1])
-def test_dimmest_steps_turn_on_outwards(goal: float) -> None:
-    """Even the light of a single step spreads from the middle, if that gets lit at all."""
-    pictures = film(fade(bytes(4 * 82)), (0, goal))
-    assert pictures[-1] == list(white(goal)[3::4])
-    assert any(pictures[6])  # it starts as soon as at any brightness
-    for picture in pictures:
-        for strip in lit(picture):
-            assert [*map(abs, strip)] == [
-                abs(i) for i in range(-20, 21) if abs(i) < math.ceil(len(strip) / 2)
-            ]
-    assert max(steps(pictures)) <= 8
-    assert any(steps(pictures)[:8]) and not any(steps(pictures)[36:])
-
-
-def test_off_goes_on_from_the_dimmest_step() -> None:
-    """It's halfway there already, so it takes about half the time."""
-    half, whole = fade(white(0.25)), fade(white(20))
-    half.aim(0, 0.0)
-    whole.aim(0, 0.0)
-    assert half.done(0.65 * OFF_S) and not half.done(0.55 * OFF_S)
-    assert whole.done(OFF_S) and not whole.done(0.95 * OFF_S)
+    assert sum(changed) == 66 and max(changed) <= 6 and changed[-6:] == [2] * 6
 
 
 @pytest.mark.parametrize(
@@ -174,11 +195,26 @@ def test_knob_turned_through_the_dimmest_steps(
     assert change.done(now + 3.0) and change.frame(now + 3.0) == white(goals[-1])
 
 
+def test_a_knob_that_keeps_turning() -> None:
+    """The middle follows as closely as after a single step, and never waits for the last one."""
+    clicks = [(0.1 * i, 5 * 1.2 ** (i + 1)) for i in range(20)]
+    pictures = film(fade(white(5)), *clicks, seconds=4.0)
+    assert all(is_curtain(p) for p in pictures)
+    ends, middle = ([p[i] for p in pictures] for i in (0, 20))
+    late = int(SWEEP_S / TICK)
+    for t in range(late, 100):
+        assert middle[t] == pytest.approx(ends[t - late], abs=1)
+    assert middle[60] > 10
+
+
 @pytest.mark.parametrize("goal", [0.25, 0.5, 1, 3])
 def test_on_just_when_it_got_dark(goal: float) -> None:
-    """It spreads from the middle as ever, even if the fade to off isn't over yet."""
-    first = [*map(abs, film(fade(bytes(4 * 82)), (0, goal))[8])]
-    for wait in range(66, 72):
+    """It comes in as ever, even if the fade to off isn't over yet."""
+    first = film(fade(bytes(4 * 82)), (0, goal))[8]
+    change = fade(white(1))
+    change.aim(0, 0.0)
+    dark = next(t for t in range(100) if not any(change.frame(t * TICK)))
+    for wait in range(dark, dark + 6):
         change = fade(white(1))
         change.aim(0, 0.0)
         assert not any(change.frame(wait * TICK))
@@ -186,62 +222,85 @@ def test_on_just_when_it_got_dark(goal: float) -> None:
         assert list(change.frame((wait + 8) * TICK)[3::4]) == first
 
 
-@pytest.mark.parametrize(("start", "goal"), [(2, 204), (204, 2), (3, 5)])
+@pytest.mark.parametrize(("start", "goal"), [(2, 204), (204, 2), (0, 204), (204, 0)])
 def test_brightness_glides_evenly(start: int, goal: int) -> None:
-    """A new brightness moves the whole strip together, in steps too small to see."""
+    """The light changes in steps too small to see, and only one way."""
     pictures = film(fade(white(start)), (0, goal))
-    assert pictures[0] == [start] * 82 and pictures[-1] == [goal] * 82
     seen = [(sum(p) / 82 / 255) ** (1 / 2.2) for p in pictures]
-    assert max(abs(b - a) for a, b in itertools.pairwise(seen)) < 0.04
+    assert max(abs(b - a) for a, b in itertools.pairwise(seen)) < 0.05
     assert seen in (sorted(seen), sorted(seen, reverse=True))
-    assert all(max(p) - min(p) <= 1 for p in pictures)
-
-
-def test_brightness_changes_while_it_still_spreads() -> None:
-    """What's lit already goes to the new level, and the spreading isn't held up."""
-    alone = film(fade(bytes(4 * 82)), (0, 200))
-    changed = film(fade(bytes(4 * 82)), (0, 200), (0.4, 20))
-    assert changed[21][20] > 60 and changed[-1] == [20] * 82
-    assert changed[34][20] < changed[21][20]
-    for before, after in zip(alone[:36], changed[:36], strict=True):
-        assert abs(sum(map(bool, before)) - sum(map(bool, after))) <= 4
-    assert 0 in changed[21] and 0 not in changed[35]
 
 
 def test_turning_around_keeps_what_shows() -> None:
     """Off in the middle of on, and on again, start from the picture at that moment."""
     pictures = film(fade(bytes(4 * 82)), (0, 139), (0.4, 0), (0.8, 139))
-    assert pictures[-1] == [139] * 82
-    steps = [
-        max(abs(a - b) for a, b in zip(before, after, strict=True))
+    assert pictures[-1] == [139] * 82 and all(is_curtain(p) for p in pictures)
+    largest = max(
+        abs(a - b)
         for before, after in itertools.pairwise(pictures)
-    ]
-    assert max(steps) < 45  # the edge passes a pixel within 0.16 s
+        for a, b in zip(before, after, strict=True)
+    )
+    assert largest < 20  # the edge takes its time to pass a pixel
 
 
-def test_no_pixel_stands_out_after_turning_around() -> None:
-    """The rounding of the picture it turned around at doesn't grow with the light."""
-    for tick in range(10, 25):
-        off, on = tick * TICK, (tick + 15) * TICK
-        pictures = film(fade(bytes(4 * 82)), (0, 139), (off, 0), (on, 139))
-        for picture in pictures[tick + 15 :]:
-            assert all(b <= a + 1 for a, b in itertools.pairwise(picture[27:41]))
+def test_no_pixel_stands_out_however_often_it_turns_around() -> None:
+    """Neighbours stay as close as the rounding of the dimmest levels allows."""
+    rng = random.Random(2)
+    for _ in range(40):
+        asks, now = [], 0.0
+        for _ in range(6):
+            asks.append((now, rng.choice([0, 0.25, 1, 5, 20, 139, 204])))
+            now += rng.uniform(0.05, 0.9)
+        pictures = film(fade(white(rng.choice([0, 1, 60]))), *asks, seconds=now + 2)
+        assert all(is_curtain(p) for p in pictures)
 
 
 @pytest.mark.parametrize("progress", [0.5, 0.8, 0.9])
 def test_white_takes_over_from_a_sunrise(progress: float) -> None:
     """Warm white as bright as the sunrise replaces it without much of a change in light."""
     picture = sunrise(progress)
-    level = level_of(picture, SEGMENTS, DEFAULT_LUX)
+    level = light(picture)
     change = fade(picture, 204)
-    assert change.on is None and change.goal == level and change.done(0.0)
+    assert not change.warm and change.goal == level and change.done(0.0)
     assert change.frame(0.0) == picture
     change.aim(round(level), 0.0)
-    levels = [
-        level_of(change.frame(t * TICK), SEGMENTS, DEFAULT_LUX) for t in range(150)
-    ]
+    levels = [light(change.frame(t * TICK)) for t in range(150)]
+    assert change.warm and not change.done(0.6)
     assert min(levels) > 0.95 * level - 0.5 and max(levels) < 1.05 * level + 0.5
     assert change.frame(3.0) == white(round(level))
+
+
+@pytest.mark.parametrize(("goal", "first"), [(204, 0), (100, 0), (40, 20), (3, 20)])
+def test_white_comes_from_the_ends_only_if_its_brighter(goal: int, first: int) -> None:
+    """The colors of a sunrise give way in the same direction as the brightness changes."""
+    change = fade(sunrise(0.8), 204)
+    assert 40 < change.goal < 100
+    change.aim(goal, 0.0)
+    colors = [
+        next(t for t in range(100) if not any(change.frame(t * TICK)[4 * i :][:3]))
+        for i in (0, 20)
+    ]
+    early = 0 if first == 0 else 1
+    assert colors[early] < 0.5 / TICK < colors[1 - early]
+
+
+def test_off_takes_the_colors_along() -> None:
+    """A sunrise that's switched off keeps its colors while it opens from the middle."""
+    picture = sunrise(0.8)
+    change = fade(picture, 204)
+    change.aim(0, 0.0)
+    halfway = change.frame(0.5)
+    assert not any(halfway[4 * 20 :][:4]) and halfway[0] > 0.5 * picture[0]
+    assert not any(change.frame(3.0))
+    change.aim(100, 0.5)  # and white comes back in from the ends
+    later = change.frame(0.9)
+    assert not any(later[:3]) and later[3] > 20 and not any(later[4 * 20 :][:4])
+    assert change.frame(4.0) == white(100)
+    red = fade(bytes((180, 0, 0, 0)) * 82)
+    red.aim(0, 0.0)
+    assert not any(any(red.frame(t * TICK)[3::4]) for t in range(150))
+    red.aim(100, 3.0)  # and nothing of a color that's gone
+    assert not any(any(red.frame(3.0 + t * TICK)[::4]) for t in range(150))
 
 
 def test_a_brighter_sunrise_dims_to_the_maximum() -> None:
@@ -249,13 +308,17 @@ def test_a_brighter_sunrise_dims_to_the_maximum() -> None:
     end = fade(bytes([204] * 4) * 82)
     assert end.goal > 500
     end.aim(204, 0.0)
-    levels = [level_of(end.frame(t * TICK), SEGMENTS, DEFAULT_LUX) for t in range(150)]
+    levels = [light(end.frame(t * TICK)) for t in range(150)]
     assert levels == sorted(levels, reverse=True) and levels[-1] == pytest.approx(204)
 
 
 @pytest.mark.parametrize("goal", [204, 102, 20])
 @pytest.mark.parametrize(
-    "picture", [*map(sunrise, (0.7, 0.8, 0.9, 1.0)), bytes((0, 0, 100, 0)) * 82]
+    "picture",
+    [
+        *map(sunrise, (0.7, 0.8, 0.9, 1.0)),
+        *(bytes(color) * 82 for color in ((0, 0, 100, 0), (204, 0, 0, 0))),
+    ],
 )
 def test_no_channel_goes_above_the_maximum(picture: bytes, goal: int) -> None:
     """Keeping the brightness even on the way to warm white doesn't overdrive anything."""
@@ -278,8 +341,8 @@ def test_a_picture_keeps_its_share_of_the_maximum() -> None:
         after = [change.frame(now + t * TICK) for t in range(100)]
         for a, b in itertools.pairwise(before + after):
             assert max(abs(x - y) for x, y in zip(a, b, strict=True)) <= 16
-        lit = [level_of(p, SEGMENTS, DEFAULT_LUX) for p in after]
-        assert lit in (sorted(lit), sorted(lit, reverse=True))
+        lights = [light(p) for p in after]
+        assert lights in (sorted(lights), sorted(lights, reverse=True))
         now += 2.0
         assert change.done(now) and after[-1] == b"".join(bytes(c) * 41 for c in colors)
 
@@ -292,6 +355,23 @@ def test_a_picture_above_the_maximum_comes_down_to_a_new_one() -> None:
     assert change.frame(2.0) == bytes((153, 60, 0, 0)) * 82
 
 
+@pytest.mark.parametrize(
+    ("maximum", "after"), [(204, (100, 40, 0, 0)), (50, (50, 20, 0, 0))]
+)
+def test_a_picture_comes_back_from_the_dark(
+    maximum: int, after: tuple[int, ...]
+) -> None:
+    """It comes in from the ends, no brighter than the maximum."""
+    change = fade(bytes((100, 40, 0, 0)) * 82, maximum)
+    change.rise(1.0)
+    assert not change.warm and not any(change.frame(1.0))
+    pictures = [change.frame(1.0 + t * TICK) for t in range(100)]
+    assert pictures[-1] == bytes(after) * 82 and change.done(3.0)
+    reds = [list(p[::4]) for p in pictures]
+    assert all(is_curtain(p) for p in reds) and any(p[0] > p[20] for p in reds)
+    assert max(max(p) for p in pictures) == after[0]
+
+
 def test_white_takes_over_while_a_picture_still_follows_the_maximum() -> None:
     """The fade starts from what shows at that moment."""
     change = fade(sunrise(1.0), 204)
@@ -300,8 +380,8 @@ def test_white_takes_over_while_a_picture_still_follows_the_maximum() -> None:
     change.aim(100, 0.2)
     after = [change.frame(0.2 + t * TICK) for t in range(150)]
     assert max(abs(a - b) for a, b in zip(before, after[0], strict=True)) <= 1
-    lit = [level_of(p, SEGMENTS, DEFAULT_LUX) for p in after]
-    assert lit == sorted(lit, reverse=True) and after[-1] == white(100)
+    lights = [light(p) for p in after]
+    assert lights == sorted(lights, reverse=True) and after[-1] == white(100)
 
 
 def test_glide_never_overshoots() -> None:
@@ -311,7 +391,7 @@ def test_glide_never_overshoots() -> None:
         glide, now = Glide(rng.choice([0.0, 3.0, 204.0])), 0.0
         for _ in range(6):
             before = glide.level(now)
-            glide.aim(rng.randint(0, 255), now, rng.uniform(0.3, 1.5))
+            glide.aim(rng.randint(0, 255), now)
             assert glide.level(now) == pytest.approx(before, abs=1.3)
             for _ in range(rng.randint(1, 30)):
                 a, now = glide.level(now), now + TICK
@@ -319,8 +399,22 @@ def test_glide_never_overshoots() -> None:
                 assert min(a, glide.goal) - 1e-6 <= b <= max(a, glide.goal) + 1e-6
 
 
-def test_single_pixel_segments() -> None:
-    """A segment of one pixel is all middle."""
-    one = Fade([Segment(0, 1)], bytes(4), DEFAULT_LUX)
-    one.aim(100, 0.0)
-    assert one.frame(5.0) == bytes((0, 0, 0, 100))
+def test_glide_keeps_its_speed() -> None:
+    """A goal that moves on, like that of a knob, doesn't hold it up."""
+    glide = Glide(20.0)
+    glide.aim(100, 0.0)
+    before = glide.level(0.16) - glide.level(0.14)
+    glide.aim(120, 0.16)
+    assert glide.level(0.18) - glide.level(0.16) > 0.8 * before > 1
+
+
+@pytest.mark.parametrize("length", [1, 2, 3, 4])
+def test_short_segments(length: int) -> None:
+    """Where a pixel is the middle, an end, or both."""
+    short = [Segment(0, length)]
+    change = Fade(short, bytes(4 * length), DEFAULT_LUX)
+    now = 0.0
+    for goal in (100, 0.5, 1, 0.5, 0):
+        change.aim(goal, now)
+        now += 5.0
+        assert change.done(now) and change.frame(now) == warm(short, goal, 4 * length)

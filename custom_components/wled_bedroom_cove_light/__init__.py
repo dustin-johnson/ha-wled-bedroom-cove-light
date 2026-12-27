@@ -1,4 +1,4 @@
-"""One light for a WLED RGBW strip: smooth warm white fades and sunrises, streamed over DDP."""
+"""One light for a WLED RGBW strip: smooth warm white fades and sunrises, streamed over UDP."""
 
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant

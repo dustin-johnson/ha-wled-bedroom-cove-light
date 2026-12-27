@@ -1,18 +1,17 @@
 """Warm white pictures, on the way from what a strip shows to the brightness asked for."""
 
-from collections.abc import Sequence
+import copy
 import math
 
 from .dimmer import pixels, warm_level
 from .picture import Rgbw, Segment, level_of
 
 EYE = 2.2  # light = what the eye sees ** EYE
-ON_S = 0.7  # warm white spreads from the middle of each segment to its ends
-OFF_S = 1.4  # and so does darkness
-EDGE = 0.3  # width of the spreading edge, as a share of the way
-STEP_S = 0.45  # the shortest change of brightness
-SPAN_S = 0.7  # and what one from dark to full takes on top
+SWEEP_S = 0.5  # from the ends of a segment to its middle, or back
+STEP_S = 0.35  # the shortest change of brightness of a pixel
+SPAN_S = 0.35  # and what one from dark to full takes on top
 SETTLED = 4.74  # rate * seconds after which a glide is 95 % there
+SAMPLES = 32  # of a sweep
 
 
 def _seen(level: float) -> float:
@@ -38,15 +37,13 @@ class Glide:
             self._speed - self._rate * pull * t
         ) * left
 
-    def aim(self, goal: float, now: float, seconds: float | None = None) -> None:
-        """Head for a goal, to be nearly there in some seconds, by default as many as the change needs."""
+    def aim(self, goal: float, now: float) -> None:
+        """Head for a goal, for as long as the change needs."""
         level = self.level(now)
-        if seconds is None:
-            seconds = STEP_S + SPAN_S * abs(_seen(goal) - _seen(level))
         at_rest = level == self.goal
         gap, speed = (0.0, 0.0) if at_rest else self._at(now)
         self._gap = gap + _seen(self.goal) - _seen(goal)
-        self._rate = SETTLED / seconds
+        self._rate = SETTLED / (STEP_S + SPAN_S * abs(_seen(goal) - _seen(level)))
         low, high = sorted((0.0, -self._rate * self._gap))
         self._speed = min(max(speed, low), high)
         self._aimed = now
@@ -60,8 +57,51 @@ class Glide:
         return self.goal if abs(level - self.goal) <= near else level
 
 
+class Curtain:
+    """A level that crosses a strip: more of it comes in from the ends, and less opens from the middle.
+
+    Of what the level was during the last sweep, the ends show the most and the middle the least.
+    """
+
+    def __init__(self, level: float) -> None:
+        """Rest at a level."""
+        self._glides = [(-math.inf, Glide(level))]  # and since when
+
+    @property
+    def goal(self) -> float:
+        """The level it leads to."""
+        return self._glides[-1][1].goal
+
+    def aim(self, goal: float, now: float, ahead: float = 0.0) -> None:
+        """Head for a goal, some share of a sweep ahead."""
+        since = now - ahead * SWEEP_S
+        glide = copy.copy(self._glides[-1][1])
+        glide.aim(goal, since)
+        self._glides.append((since, glide))
+
+    def level(self, now: float) -> float:
+        """The level that has just come in."""
+        return next(g for since, g in reversed(self._glides) if since <= now).level(now)
+
+    def levels(self, now: float) -> list[float]:
+        """The levels it had during the last sweep, from the least to the most."""
+        ago = (SWEEP_S * i / SAMPLES for i in range(SAMPLES + 1))
+        return sorted(self.level(now - t) for t in ago)
+
+    def done(self, now: float) -> bool:
+        """Whether all of the strip has the same level for good."""
+        return {*self.levels(now)} == {self.goal}
+
+
+def _at(way: float, levels: list[float]) -> float:
+    """The level at some way from the middle, 0, to the ends, 1."""
+    x = way * SAMPLES
+    i = min(int(x), SAMPLES - 1)
+    return levels[i] + (levels[i + 1] - levels[i]) * (x - i)
+
+
 class Fade:
-    """Warm white that spreads over any picture while its brightness glides."""
+    """Warm white that takes the place of any picture, and changes its brightness like a curtain."""
 
     def __init__(
         self,
@@ -76,103 +116,104 @@ class Fade:
         self._weights = weights
         self._maximum = maximum
         self._top = max(maximum, *picture)  # it may start from more
-        self._picture: Sequence[float] = picture
-        self._light = [1.0] * len(self._pixels)  # of each pixel it starts from
-        self.on: bool | None = None  # neither warm white nor dark
-        if (level := warm_level(segments, picture)) is None:
+        self._picture = picture
+        self._replaced = math.inf  # by warm white, from this moment on
+        self._inwards = True
+        level = warm_level(segments, picture)
+        self.warm = level is not None  # it shows or gets warm white, or nothing
+        if level is None:
             level = level_of(picture, segments, weights)
         else:
-            self.on = level > 0
-        self._level = level
-        self._glide = Glide(self._level)
-        self._turned = -math.inf
+            self._replaced = -math.inf
+        self._level = level  # of the picture
+        self._curtain = Curtain(level)
 
     @property
     def goal(self) -> float:
         """The level it leads to."""
-        return self._glide.goal
+        return self._curtain.goal
 
     def aim(self, goal: float, now: float) -> None:
         """Head for a level out of 255, 0 for off."""
-        on, level, drawn = goal > 0, self._glide.level(now), self._drawn(now)
-        seconds = None if on else OFF_S
-        if on is not self.on:
-            if dark := on and not any(self.frame(now)):
-                level = min(goal, 1.0)
-                seconds, self._glide = ON_S, Glide(level)
-            self._light = [1.0] * len(self._pixels)
-            if on and self.on is None:
-                as_bright = self._weights[3] * level
-                self._light = [
-                    math.sumprod(drawn[p.at : p.at + 4], self._weights) / as_bright
-                    for p in self._pixels
-                ]
-            self._picture, self._level = drawn, level
-            ahead = self._unchanged(level, goal) / (1.0 + EDGE)
-            self.on, self._turned = on, now - ahead * (ON_S if on else OFF_S)
-            if dark and ahead:  # the middle stays dark, so light comes in from the ends
-                self._glide, self._turned = Glide(0.0), -math.inf
-        self._top = max(self._maximum, *drawn)
-        self._glide.aim(goal, now, seconds)
+        frame, ahead = self.frame(now), 0.0
+        if not any(frame):
+            self._replaced = -math.inf
+        elif goal and self._replaced == math.inf:
+            self._replaced = now
+            self._inwards = goal > 0.95 * self._curtain.level(now)
+        elif self.warm and self.done(now):
+            ahead = self._unchanged(self.goal, goal)
+        self._top = max(self._maximum, *frame)
+        self._curtain.aim(goal, now, ahead)
+        self.warm = True
 
     def limit(self, maximum: float, now: float) -> None:
         """Change the maximum; any picture but warm white keeps its share of it."""
-        if self.on is None:
-            share = maximum / max(self._maximum, *self._picture)
-            picture = bytes(max(round(v * share), v > 0) for v in self._picture)
-            self._picture = picture
-            self._level = level_of(picture, self._segments, self._weights)
+        if not self.warm:
+            self._dim(maximum / max(self._maximum, *self._picture))
             self._top = max(self._top, maximum)
-            self._glide.aim(self._level, now)
+            self._curtain.aim(self._level, now)
         self._maximum = maximum
+
+    def rise(self, now: float) -> None:
+        """Have the picture come in from the dark, within the maximum."""
+        self._dim(min(1.0, self._maximum / max(self._picture)))
+        self._curtain = Curtain(0.0)
+        self._curtain.aim(self._level, now)
+
+    def _dim(self, share: float) -> None:
+        """Change the picture that it leads to."""
+        self._picture = bytes(max(round(v * share), v > 0) for v in self._picture)
+        self._level = level_of(self._picture, self._segments, self._weights)
 
     def done(self, now: float) -> bool:
         """Whether the picture is final."""
-        return now - self._turned >= (ON_S if self.on else OFF_S) and (
-            self.on is False or self._glide.level(now) == self._glide.goal
-        )
+        turning = 0.0 <= now - self._replaced < SWEEP_S + STEP_S
+        return self._curtain.done(now) and not turning
 
     def frame(self, now: float) -> bytes:
         """RGBW bytes for every pixel."""
-        drawn = self._drawn(now)
-        out = bytearray(len(drawn))
-        for pixel in self._pixels:
+        out = bytearray(len(self._picture))
+        levels = self._curtain.levels(now)
+        shares = [self._share(p.way, now) for p in self._pixels]
+        light = 1.0
+        if 0.0 < sum(shares) < len(shares):  # keeps the light of what's replaced
+            light = self._light(shares)
+        for pixel, share in zip(self._pixels, shares, strict=True):
+            level = _at(pixel.way, levels)
+            white = min(self._top, level * light)
             for c in range(pixel.at, pixel.at + 4):
-                out[c] = pixel.drive(drawn[c])
+                value = 0.0
+                if share < 1.0:
+                    old = min(self._top, self._picture[c] * level / self._level)
+                    value = (1.0 - share) * old
+                if c == pixel.at + 3:
+                    value += share * white
+                out[c] = pixel.drive(value)
         return bytes(out)
 
-    def _unchanged(self, *levels: float) -> float:
-        """How far from the middle all pixels already look as at these levels, as a share of the way."""
-        changing = (
-            p.way
+    def _share(self, way: float, now: float) -> float:
+        """How far warm white has replaced the picture, 0..1."""
+        delay = SWEEP_S * (1.0 - way if self._inwards else way)
+        x = min(1.0, max(0.0, (now - self._replaced - delay) / STEP_S))
+        return x * x * (3.0 - 2.0 * x)
+
+    def _light(self, shares: list[float]) -> float:
+        """How bright the picture is where it's replaced, compared to all of it."""
+        lights = (
+            math.sumprod(self._picture[p.at : p.at + 4], self._weights)
             for p in self._pixels
-            for level in levels
-            if [p.drive(v) for v in self._picture[p.at : p.at + 4]]
-            != [0, 0, 0, p.drive(level)]
         )
-        return min(changing, default=0.0)
+        as_bright = self._weights[3] * self._level * sum(shares)
+        return math.sumprod(shares, lights) / as_bright
 
-    def _drawn(self, now: float) -> list[float]:
-        level, shares = self._glide.level(now), self._shares(now)
-        keep = level / self._level if self._level else 0.0
-        white = 0.0
-        if self.on:
-            covered = math.sumprod(shares, self._light) / (sum(shares) or 1.0)
-            white = min(self._top, level * covered)
-        drawn = [0.0] * len(self._picture)
-        for pixel, share in zip(self._pixels, shares, strict=True):
-            for c in range(pixel.at, pixel.at + 4):
-                drawn[c] = min(self._top, self._picture[c] * keep) * (1.0 - share)
-            drawn[pixel.at + 3] += share * (
-                white if white >= 1.0 else pixel.drive(white)
-            )
-        return drawn
-
-    def _shares(self, now: float) -> list[float]:
-        """How far the new picture has replaced the old one at each pixel, 0..1."""
-        if self.on is None:
-            return [0.0] * len(self._pixels)
-        way = (now - self._turned) / (ON_S if self.on else OFF_S)
-        front = (1.0 + EDGE) * min(1.0, way)
-        shares = (min(1.0, max(0.0, (front - p.way) / EDGE)) for p in self._pixels)
-        return [s * s * (3.0 - 2.0 * s) for s in shares]
+    def _unchanged(self, level: float, goal: float) -> float:
+        """For how much of a sweep to another level nothing would change yet."""
+        return min(
+            (
+                1.0 - p.way if goal > level else p.way
+                for p in self._pixels
+                if p.drive(level) != p.drive(goal)
+            ),
+            default=0.0,
+        )
