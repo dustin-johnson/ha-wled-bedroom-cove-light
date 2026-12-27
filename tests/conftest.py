@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable, Iterator
 import copy
+import itertools
 import logging
 from typing import Any
 
@@ -73,13 +74,17 @@ def plain(*color: int, on: bool = True, bri: int = 255) -> dict[str, Any]:
     return state
 
 
+def update(state: dict[str, Any], segs: list[dict[str, Any]]) -> None:
+    """Change the settings of segments."""
+    for seg in segs:
+        target = next(s for s in state["seg"] if s["id"] == seg["id"])
+        target.update({k: v for k, v in seg.items() if k != "i"})
+
+
 def holding(level: float) -> dict[str, Any]:
     """The state in which warm white at a level was left."""
     state = plain(0, 0, 0, 0)
-    for seg, left in zip(
-        state["seg"], Strip(state, GAMMA).white(level)["seg"], strict=True
-    ):
-        seg.update(left)
+    update(state, Strip(state, GAMMA).white(level)["seg"])
     return state
 
 
@@ -113,6 +118,8 @@ class FakeWled:
         self.posts: list[dict[str, Any]] = []
         self.packets: list[bytes] = []
         self.lit: list[bytes] = []  # what the LEDs showed, RGBW
+        self.exposed: list[str] = []  # when it might have shown a wrong picture
+        self.tasks: list[asyncio.Task[None]] = []  # that end before it does
         self.live = False
         self.brightness = 0
         self.pixels = self.drawn = bytes(32)
@@ -139,6 +146,16 @@ class FakeWled:
         """What the integration makes of the state."""
         return Strip(copy.deepcopy(self.state), GAMMA)
 
+    def lapse(self) -> None:
+        """Let live mode time out now, as if the last frame had been long ago."""
+        self._exit_live()
+        self._later(DRAW_S, self._draw)
+
+    def _expose(self, what: str) -> None:
+        """Note a change between a stream and its own colors, which it's not safe to make while lit."""
+        if self.lit and any(self.lit[-1]):
+            self.exposed.append(what)
+
     def _later(self, delay: float, action: Callable[[], None]) -> asyncio.TimerHandle:
         timer = asyncio.get_running_loop().call_later(delay, action)
         self.timers.append(timer)
@@ -148,6 +165,7 @@ class FakeWled:
         self.packets.append(data)
         overridden = self.state["lor"]
         if not self.live and not overridden:  # realtimeLock()
+            self._expose("start")
             self.pixels = bytes(32)
             self.brightness = self.brightness or self.state["bri"]
         self.live = True
@@ -155,7 +173,7 @@ class FakeWled:
             self.pixels = data[10:]
         if self.timeout is not None:
             self.timeout.cancel()
-        self.timeout = self._later(REALTIME_S, self._exit_live)
+        self.timeout = self._later(REALTIME_S, self.lapse)
         self._later(SHOW_S, self._show)
 
     def _show(self) -> None:
@@ -169,8 +187,14 @@ class FakeWled:
         """WS2812FX::service(), which WLED skips during a stream."""
         if self.live and not self.state["lor"]:
             return
-        self.drawn = b"".join(drawn(s) for s in self.state["seg"])
+        for seg in self.state["seg"]:
+            if not seg.get("frz"):
+                self._fill(seg, drawn(seg))
         self._show()
+
+    def _fill(self, seg: dict[str, Any], pixels: bytes) -> None:
+        start, stop = 4 * seg["start"], 4 * seg["stop"]
+        self.drawn = self.drawn[:start] + pixels + self.drawn[stop:]
 
     def _exit_live(self) -> None:
         """exitRealtime(), which shows the segments without redrawing them first."""
@@ -194,14 +218,25 @@ class FakeWled:
     async def _post(self, request: web.Request) -> web.Response:
         body = await request.json()
         self.posts.append(body)
-        for k in ("on", "bri", "lor"):
+        if self.live and body.get("live") is False and body.get("on", True):
+            self._expose("end")
+        elif self.live and self.state["lor"] and body.get("lor") == 0:
+            self._expose("back")
+        for k in ("on", "bri", "lor", "nl"):
             if k in body:
                 self.state[k] = body[k]
         if body.get("live") is False:
             self._exit_live()
         for seg in body.get("seg", []):
-            target = next(s for s in self.state["seg"] if s["id"] == seg["id"])
-            target.update(seg)
+            update(self.state, [seg])
+            if "i" in seg:  # single pixels, on a cleared and frozen segment
+                target = next(s for s in self.state["seg"] if s["id"] == seg["id"])
+                assert not target.get("frz")
+                target["frz"] = True
+                pixels = [bytes(4)] * (target["stop"] - target["start"])
+                for start, stop, color in itertools.batched(seg["i"], 3, strict=True):
+                    pixels[start:stop] = [bytes(color)] * (stop - start)
+                self._fill(target, b"".join(pixels))
         if body.keys() & {"on", "bri", "seg"}:
             self.brightness = self.state["bri"] if self.state["on"] else 0
         self._later(DRAW_S, self._draw)
@@ -227,6 +262,9 @@ class FakeWled:
 
     async def close(self) -> None:
         """Stop listening."""
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
         for timer in self.timers:
             timer.cancel()
         await self.session.close()

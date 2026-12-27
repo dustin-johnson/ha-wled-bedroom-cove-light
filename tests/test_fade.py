@@ -92,7 +92,16 @@ def steps(pictures: list[list[int]]) -> list[int]:
 
 @pytest.mark.parametrize(
     ("start", "goal"),
-    [(1, 0.5), (0.5, 0.25), (0.25, 0), (0.5, 0), (1, 0), (0.25, 0.5), (0.5, 1)],
+    [
+        (0, 0.25),
+        (0.25, 0.5),
+        (0.5, 1),
+        (1, 0.5),
+        (0.5, 0.25),
+        (0.25, 0),
+        (0.5, 0),
+        (1, 0),
+    ],
 )
 def test_dimmest_steps_open_and_close_from_the_ends(start: float, goal: float) -> None:
     """Like curtains: the middle is dark first and lit last, one strip after the other."""
@@ -107,20 +116,29 @@ def test_dimmest_steps_open_and_close_from_the_ends(start: float, goal: float) -
             ]
         assert not lit(picture)[0] or len(lit(picture)[1]) > 20
     assert max(steps(pictures)) <= 8
-    assert any(steps(pictures)[:10]) and not any(steps(pictures)[50:])
+    assert any(steps(pictures)[:10]) and not any(steps(pictures)[65:])
 
 
-@pytest.mark.parametrize(("goal", "start"), [(0.25, 11), (0.5, 0), (1, 0)])
-def test_dimmest_steps_turn_on_outwards(goal: float, start: int) -> None:
-    """Even the light of a single step spreads from the middle, or from where the dark ends."""
+def test_the_lowest_step_ends_gently() -> None:
+    """On a long strip, the last pixels light up one at a time at each end."""
+    long = [Segment(0, 131), Segment(131, 131)]
+    change = Fade(long, bytes(4 * 262), DEFAULT_LUX)
+    change.aim(0.25, 0.0)
+    pictures = [list(change.frame(tick * TICK)[3::4]) for tick in range(80)]
+    changed = [n for n in steps(pictures) if n]
+    assert sum(changed) == 66 and max(changed) <= 4 and changed[-6:] == [2] * 6
+
+
+@pytest.mark.parametrize("goal", [0.5, 1])
+def test_dimmest_steps_turn_on_outwards(goal: float) -> None:
+    """Even the light of a single step spreads from the middle, if that gets lit at all."""
     pictures = film(fade(bytes(4 * 82)), (0, goal))
     assert pictures[-1] == list(white(goal)[3::4])
+    assert any(pictures[6])  # it starts as soon as at any brightness
     for picture in pictures:
         for strip in lit(picture):
             assert [*map(abs, strip)] == [
-                abs(i)
-                for i in range(-20, 21)
-                if start <= abs(i) < start + math.ceil(len(strip) / 2)
+                abs(i) for i in range(-20, 21) if abs(i) < math.ceil(len(strip) / 2)
             ]
     assert max(steps(pictures)) <= 8
     assert any(steps(pictures)[:8]) and not any(steps(pictures)[36:])

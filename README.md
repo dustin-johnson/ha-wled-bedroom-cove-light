@@ -16,7 +16,8 @@ this integration draws every fade itself:
 
 - **It takes a brightness, on or off, and nothing else.** A dashboard, a remote, a knob and a voice assistant all
   get the same fade.
-- **On and off spread from the middle** of each segment to its ends.
+- **On and off spread from the middle** of each segment to its ends. Only 1% comes in from the ends, because its
+  middle stays dark.
 - **Brightness glides evenly to the eye**, and by itself: what's lit already goes to a new brightness while the
   rest still spreads.
 - **There's more room at the dim end.** Equal steps of light look large when it's dim and tiny when it's bright, so
@@ -31,7 +32,12 @@ this integration draws every fade itself:
 - **Nothing goes above the Maximum brightness**: not the light at 100%, not a sunrise, and not what comes back
   after one. Set it once to keep the LEDs from getting too hot. A new maximum shows at once, whatever is on.
 
-When a fade is done, WLED shows the result by itself, so nothing depends on Home Assistant until the next change. It's
+WLED can flicker for a moment when it changes between its own colors and a stream, so the light is a single stream for
+as long as it's on. WLED's app then says that it's receiving live data. Choose *Override once* there to use the app,
+which has the light until the next command from Home Assistant. WLED doesn't start presets or playlists during a stream,
+only once it's overridden or over.
+
+After each change, WLED gets the result as its own colors too, so the light stays as it is if Home Assistant stops. It's
 an ordinary solid color, except at 1%: two lit ends are WLED's *Solid Pattern* effect, for which the segment's palette,
 grouping, spacing and offset go back to their defaults. WLED's own effects keep their colors when the brightness
 changes. WLED fades those, since only it knows what they look like.
@@ -114,7 +120,7 @@ A sunrise starts in the dark. If the light is on, it fades out first.
 
 ### How a sunrise ends
 
-- **Completed:** the light stays at the final color as an ordinary WLED solid color.
+- **Completed:** the light stays at the final color.
 - **Stopped** with the switch: the light fades back to what it showed before the sunrise.
 - **Interrupted:** the light was turned on, off or to another brightness and fades there, or the WLED app or
   anything else changed it, and that change stays.
@@ -221,7 +227,7 @@ brightness*: `lux` lights up each channel fully, and `stream` goes up to `--peak
 
 | Symptom | Likely cause |
 | --- | --- |
-| Sunrise preview turns the light off for a few seconds, then puts it back, and a repair appears | UDP 4048 from Home Assistant to the controller is blocked. Allow it in your firewall. HTTP getting through doesn't mean UDP does. |
+| A sunrise doesn't show, the light changes a few seconds late and without a fade, and a repair appears | UDP 4048 from Home Assistant to the controller is blocked. Allow it in your firewall. HTTP getting through doesn't mean UDP does. |
 | The end of the sunrise looks too white or too cold | Auto-white is on in LED Preferences. A repair says so. |
 | The start steps visibly | *Skip gamma correction* is off in Sync Interfaces. A repair says so. |
 | The sunrise stops after a few seconds | Something else changed the light, such as an automation, or another realtime source took over. *Last sunrise* shows *interrupted*. |
@@ -240,7 +246,7 @@ Under `custom_components/wled_bedroom_cove_light/`, each part has one job:
 | `fade.py`, `sunrise.py` | Only make pictures, from numbers. They don't know of each other, WLED or Home Assistant. |
 | `dimmer.py` | What a brightness means: a level of warm white, and which pixels show it when it's less than one level of them all. |
 | `picture.py` | What a picture is, and how bright it looks. |
-| `player.py` | The one owner of the strip while something moves on it: takes it over as it is, plays pictures within the maximum brightness, and leaves WLED with the result. |
+| `player.py` | The one owner of the strip while it's lit: takes it over as it is, streams pictures within the maximum brightness, tells WLED what shows, and gives way when someone else changes the light. |
 | `wled.py` | WLED's JSON API and realtime input. |
 | `coordinator.py` | What the light was asked for and what it shows, for the entities. |
 

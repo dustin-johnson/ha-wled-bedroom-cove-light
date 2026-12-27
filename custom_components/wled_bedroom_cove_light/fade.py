@@ -56,7 +56,7 @@ class Glide:
         """The level now, exactly the goal once the rest is too small to see."""
         seen = max(0.0, _seen(self.goal) + self._at(now)[0])
         level = 255.0 * math.pow(seen, EYE)
-        near = max(0.02, 0.005 * self.goal)
+        near = 0.005 * max(1.0, self.goal)
         return self.goal if abs(level - self.goal) <= near else level
 
 
@@ -97,7 +97,7 @@ class Fade:
         on, level, drawn = goal > 0, self._glide.level(now), self._drawn(now)
         seconds = None if on else OFF_S
         if on is not self.on:
-            if on and not any(self.frame(now)):
+            if dark := on and not any(self.frame(now)):
                 level = min(goal, 1.0)
                 seconds, self._glide = ON_S, Glide(level)
             self._light = [1.0] * len(self._pixels)
@@ -110,6 +110,8 @@ class Fade:
             self._picture, self._level = drawn, level
             ahead = self._unchanged(level, goal) / (1.0 + EDGE)
             self.on, self._turned = on, now - ahead * (ON_S if on else OFF_S)
+            if dark and ahead:  # the middle stays dark, so light comes in from the ends
+                self._glide, self._turned = Glide(0.0), -math.inf
         self._top = max(self._maximum, *drawn)
         self._glide.aim(goal, now, seconds)
 

@@ -90,7 +90,8 @@ class FakePlayer:
     def __init__(self, client: WledClient, strip: Strip, **kw: Any) -> None:
         """Record what the coordinator handed over."""
         self.client, self.strip, self.kw = client, strip, kw
-        self.live_confirmed = True
+        self.usual: float = kw["usual"]
+        self.looks = 0
         self.warm = not any(strip.picture[:3])
         self.level = self.goal = strip.level(DEFAULT_LUX)
         self.fades: list[float] = []
@@ -124,6 +125,10 @@ class FakePlayer:
         """Go back to the dark."""
         self.goal = 0.0
         self.finish(Outcome.STOPPED)
+
+    def look(self) -> None:
+        """Count how often the coordinator asks for a check."""
+        self.looks += 1
 
     def progress(self, p: float, level: float) -> None:
         """Report progress, as Player does."""
@@ -603,7 +608,6 @@ async def test_blocked_stream_raises_a_repair(
     issues = ir.async_get(hass)
     issue_id = f"stream_blocked_{entry.entry_id}"
     await call(hass, DOMAIN, "start_sunrise", SWITCH)
-    players[-1].live_confirmed = False
     await end(hass, players[-1], WledNotLive("blocked"))
     issue = issues.async_get_issue(DOMAIN, issue_id)
     assert issue is not None and issue.translation_placeholders == {
@@ -614,12 +618,13 @@ async def test_blocked_stream_raises_a_repair(
         state(hass, OUTCOME) == "error" and entry.runtime_data.last_error == "blocked"
     )
 
-    await call(hass, DOMAIN, "start_sunrise", SWITCH)
-    await finish(hass, players[-1])
+    await call(hass, "light", "turn_on", LIGHT)
+    assert issues.async_get_issue(DOMAIN, issue_id) is not None
+    players[-1].kw["on_live"]()
     assert issues.async_get_issue(DOMAIN, issue_id) is None
+    await end(hass, players[-1])
 
     await call(hass, DOMAIN, "start_sunrise", SWITCH)
-    players[-1].live_confirmed = False
     await end(hass, players[-1], WledNotLive("blocked"))
     await hass.config_entries.async_remove(entry.entry_id)
     assert issues.async_get_issue(DOMAIN, issue_id) is None
@@ -748,6 +753,10 @@ async def test_light_turns_on_and_off(
     assert (full, low, off) == (205, 0.25, 0)  # 204 isn't in the gamma table
     assert usual == level(173, 80) == 114
     assert (player.kw["usual"], player.kw["maximum"]) == (usual, full)
+    await call(hass, "number", "set_value", USUAL, value=20)
+    assert player.usual == level(51, 80)
+    await call(hass, "number", "set_value", MAXIMUM, value=50)
+    assert player.usual == level(51, 50)
 
 
 async def test_dimmest_steps(
@@ -875,7 +884,12 @@ async def test_light_follows_wled(
     main = registry.async_get_or_create(
         "light", "wled", "aabbccddeeff", config_entry=wled
     ).entity_id
-    registry.async_get_or_create("select", "wled", "aabbccddeeff_x", config_entry=wled)
+    override, preset = (
+        registry.async_get_or_create(
+            "select", "wled", f"aabbccddeeff_{key}", config_entry=wled
+        ).entity_id
+        for key in ("live_override", "preset")
+    )
     add_wled(hass, unique_id="001122334455")
     entry = sunrise_entry(hass)
     await hass.config_entries.async_setup(entry.entry_id)
@@ -894,11 +908,17 @@ async def test_light_follows_wled(
     assert shown(hass) is None
 
     await call(hass, "light", "turn_on", LIGHT, brightness=200)
-    asked = light.asked
-    hass.states.async_set(main, "off")
+    asked, player = light.asked, players[-1]
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=90))
     await hass.async_block_till_done()
-    assert light.asked == asked and shown(hass) == 200
+    assert player.looks == 0
+    hass.states.async_set(main, "off")
+    await look(hass, 120)
+    assert light.asked == asked and shown(hass) == 200 and player.looks == 1
+    hass.states.async_set(preset, "On")
+    hass.states.async_set(override, "1")
+    await hass.async_block_till_done()
+    assert player.looks == 2
     await end(hass, players[-1])
     assert shown(hass) is None
 

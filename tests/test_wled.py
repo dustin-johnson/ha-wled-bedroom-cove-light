@@ -75,7 +75,7 @@ def test_a_state_tells_its_level(level: float) -> None:
     """What was left on the light is found again, after a restart for example."""
     strip = Strip(holding(level), GAMMA)
     assert strip.levels == LEVELS and strip.level(DEFAULT_LUX) == level
-    assert not strip.effect and strip.plain
+    assert not strip.effect
     assert strip.colors(strip.picture) == strip.white(level)
 
 
@@ -121,9 +121,9 @@ def test_not_every_strip_can_be_half_lit(length: int, halved: bool) -> None:
 def test_pictures_with_more_colors(ends: int) -> None:
     """A segment gets the color of its first pixel, which is all that WLED can do."""
     picture = bytes((ends, 0, 0, 0, 20, 5, 0, 0, 20, 5, 0, 0, ends, 0, 0, 0)) * 2
-    colors = Strip(holding(1), GAMMA).colors(picture)
-    assert [s["fx"] for s in colors["seg"]] == [0, 0]
-    [shown] = {tuple(s["col"][0]) for s in colors["seg"]}
+    segments = Strip(holding(1), GAMMA).colors(picture)["seg"][:2]
+    assert [s["fx"] for s in segments] == [0, 0]
+    [shown] = {tuple(s["col"][0]) for s in segments}
     assert bool(shown[0]) is bool(ends) and not any(shown[1:])
 
 

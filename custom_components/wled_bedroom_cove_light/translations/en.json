@@ -73,7 +73,7 @@
   "issues": {
     "stream_blocked": {
       "title": "{name} isn't receiving the light data",
-      "description": "Home Assistant reaches the WLED device at {host} over HTTP, but the light data never arrives. It travels separately, as DDP on UDP port 4048. Without it, sunrises don't show and fades are skipped. Allow UDP 4048 from Home Assistant to the device in your firewall, then press Sunrise preview. This clears after the next sunrise that gets through."
+      "description": "Home Assistant reaches the WLED device at {host} over HTTP, but the light data never arrives. It travels separately, as DDP on UDP port 4048. Without it, sunrises don't show and fades are skipped. Allow UDP 4048 from Home Assistant to the device in your firewall, then turn the light off and on. This clears once the light data gets through."
     },
     "realtime_off": {
       "title": "{name} can't receive the light data",

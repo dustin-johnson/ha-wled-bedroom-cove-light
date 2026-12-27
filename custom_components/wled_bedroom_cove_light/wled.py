@@ -182,13 +182,6 @@ class Strip:
         self.effect = any(
             s.get("frz") or (s.get("fx") and not _dark_middle(s)) for s in lit
         )
-        # whether it's plain colors at full brightness already, so that a stream can start right away
-        self.plain = (
-            self.bri == 255
-            and not state.get("lor")
-            and not self.effect
-            and all(s.get("on", True) and s.get("bri", 255) == 255 for s in segs)
-        )
         picture = bytearray(4 * max(s["stop"] for s in segs))
         if not self.effect:
             for s in lit:
@@ -199,6 +192,10 @@ class Strip:
                     start, stop = middle
                     picture[4 * start : 4 * stop] = bytes(4 * (stop - start))
         self.picture = bytes(picture)  # RGBW as the LEDs get it
+
+    def now(self, state: Json) -> Strip:
+        """The same strip, from a newer /json/state."""
+        return Strip(state, self._gamma)
 
     def _shown(self, color: list[int], bri: int) -> bytes:
         levels = [round(v * bri / 255) for v in (*color, 0)[:4]]
@@ -223,16 +220,22 @@ class Strip:
 
         A segment may also have its color at both ends only.
         """
+        segments = [
+            self._segment(i, picture[4 * s.start : 4 * (s.start + s.length)])
+            for i, s in self.segments.items()
+        ]
         return {
             "on": True,
             "bri": 255,
             "tt": 0,
             "lor": 0,
-            "seg": [
-                self._segment(i, picture[4 * s.start : 4 * (s.start + s.length)])
-                for i, s in self.segments.items()
-            ],
+            "nl": {"on": False},
+            "seg": [*segments, *({"id": i, "frz": False} for i in self.segments)],
         }
+
+    def shows(self, picture: bytes) -> bool:
+        """Whether it has the colors of a picture."""
+        return self.colors(self.picture) == self.colors(picture)
 
     def bri_within(self, maximum: float) -> int:
         """Its brightness, or less if any channel gets more than the maximum."""
@@ -249,19 +252,21 @@ class Strip:
 
     def _segment(self, i: int, picture: bytes) -> Json:
         pixels = list(itertools.batched(picture, 4, strict=True))
-        color, dark = pixels[0], pixels.count((0, 0, 0, 0))
+        length, dark = len(pixels), pixels.count((0, 0, 0, 0))
+        color = [color_input_for(c, self._gamma) for c in pixels[0]]
         state = {
             "id": i,
             "on": True,
             "bri": 255,
             "fx": 0,
-            "frz": False,
-            "col": [[color_input_for(c, self._gamma) for c in color], BLACK, BLACK],
+            "col": [color, BLACK, BLACK],
+            "i": [0, length, color],  # since WLED draws no effects during a stream
         }
         if any(color) and dark:
-            ends = (len(pixels) - dark) // 2
+            ends = (length - dark) // 2
             state |= {"fx": PATTERN, "sx": ends - 1, "ix": dark - 1, "pal": 0}
             state |= {"grp": 1, "spc": 0, "of": 0}
+            state["i"] = [0, ends, color, ends + dark, length, color]
         return state
 
 

@@ -10,6 +10,7 @@ Needs Python 3.14 and aiohttp; Home Assistant is not involved.
 import argparse
 import asyncio
 from collections.abc import Awaitable, Callable
+import contextlib
 import itertools
 import pathlib
 import sys
@@ -40,6 +41,8 @@ from wled_bedroom_cove_light.wled import (  # noqa: E402
     gamma_table,
     probe,
 )
+
+BACK_S = 2.0  # after a sunrise, to fade back to what the light showed before
 
 
 def params_from(a: argparse.Namespace) -> Params:
@@ -161,13 +164,17 @@ async def cmd_stream(a: argparse.Namespace, client: WledClient) -> int:
                 flush=True,
             )
 
+    def end(outcome: Outcome) -> None:
+        ended.append(outcome)
+        limit.reschedule(asyncio.get_running_loop().time() + BACK_S)
+
     try:
         player = Player(
             client,
             Strip(await client.state(), gamma_table(cfg)),
             weights=prm.weights,
             on_progress=progress,
-            on_end=ended.append,
+            on_end=end,
         )
         player.play(
             animate,
@@ -179,7 +186,9 @@ async def cmd_stream(a: argparse.Namespace, client: WledClient) -> int:
                 hold_s=a.hold,
             ),
         )
-        await player.run()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(None) as limit:
+                await player.run()
     except WledError as err:
         print(f"{time.strftime('%H:%M:%S')} error: {err}")
         return 1

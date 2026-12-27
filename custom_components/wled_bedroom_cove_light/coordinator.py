@@ -225,20 +225,23 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
     def async_follow(self) -> None:
         """Look again whenever the WLED integration sees the light change, until Home Assistant stops."""
         registry = er.async_get(self.hass)
-        lights = [
+        entities = [
             entity.entity_id
             for wled in self.hass.config_entries.async_entries(WLED_DOMAIN)
             if wled.unique_id and format_mac(wled.unique_id) == self.mac
             for entity in er.async_entries_for_config_entry(registry, wled.entry_id)
             if entity.domain == LIGHT_DOMAIN
+            or entity.unique_id.endswith("_live_override")
         ]
 
         async def changed(_: Event[EventStateChangedData]) -> None:
             if self._player is None:
                 await self.async_request_refresh()
+            else:
+                self._player.look()
 
         self.config_entry.async_on_unload(
-            async_track_state_change_event(self.hass, lights, changed)
+            async_track_state_change_event(self.hass, entities, changed)
         )
         self.config_entry.async_on_unload(
             self.hass.async_add_shutdown_job(HassJob(self._async_finish))
@@ -254,6 +257,8 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
         """Change the settings; what shows keeps its brightness, so a new maximum shows at once."""
         brightness, before, old = self.brightness, self._level(255), self.settings
         self.settings = settings
+        if self._player is not None:
+            self._player.usual = self._level(self._usual)
         self.async_update_listeners()
         if settings.maximum_pct != old.maximum_pct:
             await self._async_limit(brightness, before)
@@ -385,6 +390,7 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
             weights=self.weights,
             maximum=maximum or self._level(255),
             usual=self._level(self._usual),
+            on_live=self._async_on_live,
             on_progress=self._async_on_progress,
             on_end=self._async_on_end,
         )
@@ -398,7 +404,6 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
             )
 
     async def _async_run(self, player: Player) -> None:
-        stream_issue = issue_id(ISSUE_STREAM_BLOCKED, self.config_entry)
         self.last_error = None
         try:
             await player.run()
@@ -407,7 +412,7 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
             ir.async_create_issue(
                 self.hass,
                 DOMAIN,
-                stream_issue,
+                issue_id(ISSUE_STREAM_BLOCKED, self.config_entry),
                 is_fixable=False,
                 severity=ir.IssueSeverity.ERROR,
                 translation_key=ISSUE_STREAM_BLOCKED,
@@ -422,13 +427,16 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
             _LOGGER.exception("%s: drawing failed", self.name)
         finally:
             self._player = self._drawing = None
-        if player.live_confirmed:
-            ir.async_delete_issue(self.hass, DOMAIN, stream_issue)
         await self.async_refresh()
 
     def _failed(self, err: WledError) -> None:
         self.last_error = str(err)
         _LOGGER.warning("%s: %s", self.name, err)
+
+    @callback
+    def _async_on_live(self) -> None:
+        key = issue_id(ISSUE_STREAM_BLOCKED, self.config_entry)
+        ir.async_delete_issue(self.hass, DOMAIN, key)
 
     @callback
     def _async_on_progress(self, progress: float) -> None:
