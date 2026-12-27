@@ -11,6 +11,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 import pytest
 
+from custom_components.wled_bedroom_cove_light.dimmer import lasting
 from custom_components.wled_bedroom_cove_light.wled import (
     Strip,
     WledClient,
@@ -24,6 +25,7 @@ INFO = {
     "leds": {"count": 8, "lc": 3, "rgbw": True},
 }
 OFF = [0, 0, 0, 0]
+DEFAULTS = {"sx": 128, "ix": 128, "pal": 0, "grp": 1, "spc": 0, "of": 0}
 STATE: dict[str, Any] = {
     "on": False,
     "bri": 77,
@@ -39,6 +41,7 @@ STATE: dict[str, Any] = {
             "bri": 255,
             "fx": 9,
             "col": [[9, 8, 7, 6], OFF, OFF],
+            **DEFAULTS,
         },
         {
             "id": 1,
@@ -48,11 +51,13 @@ STATE: dict[str, Any] = {
             "bri": 200,
             "fx": 9,
             "col": [[1, 2, 3, 4], OFF, OFF],
+            **DEFAULTS,
         },
     ],
 }
 GAMMA = gamma_table({})
 assert GAMMA is not None
+LEVELS = lasting(set(GAMMA), 2, halved=True)
 
 SHOW_S = 0.015  # WLED shows a streamed frame up to this late
 DRAW_S = 0.024  # and redraws the segments this often
@@ -66,6 +71,27 @@ def plain(*color: int, on: bool = True, bri: int = 255) -> dict[str, Any]:
     for seg in state["seg"]:
         seg.update(fx=0, bri=255, col=[list(color), OFF, OFF])
     return state
+
+
+def holding(level: float) -> dict[str, Any]:
+    """The state in which warm white at a level was left."""
+    state = plain(0, 0, 0, 0)
+    for seg, left in zip(
+        state["seg"], Strip(state, GAMMA).white(level)["seg"], strict=True
+    ):
+        seg.update(left)
+    return state
+
+
+def drawn(seg: dict[str, Any]) -> bytes:
+    """The colors WLED draws on a segment: mode_static_pattern() for effect 83, or else one color."""
+    length, step = seg["stop"] - seg["start"], seg["grp"] + seg["spc"]
+    pixels = [bytes(4)] * length
+    for k in range(-(-length // step)):
+        second = seg["fx"] == 83 and k % (seg["sx"] + seg["ix"] + 2) > seg["sx"]
+        for i in range(k * step, min(k * step + seg["grp"], length)):
+            pixels[(i + seg["of"]) % length] = bytes(seg["col"][second])
+    return b"".join(pixels)
 
 
 class _Receiver(asyncio.DatagramProtocol):
@@ -143,9 +169,7 @@ class FakeWled:
         """WS2812FX::service(), which WLED skips during a stream."""
         if self.live and not self.state["lor"]:
             return
-        self.drawn = b"".join(
-            bytes(s["col"][0]) * (s["stop"] - s["start"]) for s in self.state["seg"]
-        )
+        self.drawn = b"".join(drawn(s) for s in self.state["seg"])
         self._show()
 
     def _exit_live(self) -> None:
@@ -177,9 +201,7 @@ class FakeWled:
             self._exit_live()
         for seg in body.get("seg", []):
             target = next(s for s in self.state["seg"] if s["id"] == seg["id"])
-            target.update(
-                {k: v for k, v in seg.items() if k in {"on", "bri", "fx", "col"}}
-            )
+            target.update(seg)
         if body.keys() & {"on", "bri", "seg"}:
             self.brightness = self.state["bri"] if self.state["on"] else 0
         self._later(DRAW_S, self._draw)

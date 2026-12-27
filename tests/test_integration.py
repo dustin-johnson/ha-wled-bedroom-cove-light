@@ -17,7 +17,8 @@ from pytest_homeassistant.components.diagnostics import get_diagnostics_for_conf
 from pytest_homeassistant.typing import ClientSessionGenerator
 
 from custom_components.wled_bedroom_cove_light.const import DEFAULT_CALIBRATION, DOMAIN
-from custom_components.wled_bedroom_cove_light.picture import Segment
+from custom_components.wled_bedroom_cove_light.dimmer import Scale
+from custom_components.wled_bedroom_cove_light.picture import DEFAULT_LUX, Segment
 from custom_components.wled_bedroom_cove_light.player import Outcome, RunSpec
 from custom_components.wled_bedroom_cove_light.sunrise import Params
 from custom_components.wled_bedroom_cove_light.wled import (
@@ -26,7 +27,6 @@ from custom_components.wled_bedroom_cove_light.wled import (
     WledClient,
     WledError,
     WledNotLive,
-    reachable,
 )
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.const import EntityCategory
@@ -49,7 +49,7 @@ from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
-from .conftest import GAMMA, STATE, plain
+from .conftest import LEVELS, STATE, holding, plain
 
 INFO = {
     "name": "Bedroom",
@@ -92,9 +92,9 @@ class FakePlayer:
         self.client, self.strip, self.kw = client, strip, kw
         self.live_confirmed = True
         self.warm = not any(strip.picture[:3])
-        self.level = self.goal = float(max(strip.picture))
-        self.fades: list[int] = []
-        self.limits: list[int] = []
+        self.level = self.goal = strip.level(DEFAULT_LUX)
+        self.fades: list[float] = []
+        self.limits: list[float] = []
         self.animate: Any = None
         self.spec: RunSpec | None = None
         self.ended: asyncio.Future[None] = asyncio.get_running_loop().create_future()
@@ -106,13 +106,13 @@ class FakePlayer:
         params: Params = self.animate([Segment(0, 4)]).prm
         return params
 
-    def fade(self, level: int) -> None:
+    def fade(self, level: float) -> None:
         """Get there at once."""
         self.finish(Outcome.INTERRUPTED)
         self.fades.append(level)
-        self.level = self.goal = float(level)
+        self.level = self.goal = level
 
-    def limit(self, maximum: int) -> None:
+    def limit(self, maximum: float) -> None:
         """Record the new maximum."""
         self.limits.append(maximum)
 
@@ -278,6 +278,17 @@ def state(hass: HomeAssistant, entity_id: str) -> str:
     current = hass.states.get(entity_id)
     assert current is not None
     return current.state
+
+
+def level(brightness: int, maximum: float = 100) -> float:
+    """What a brightness comes to with a maximum in percent."""
+    return Scale(LEVELS, 2.55 * maximum).level(brightness)
+
+
+async def look(hass: HomeAssistant, seconds: float = 40) -> None:
+    """Let the coordinator look at the light again."""
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=seconds))
+    await hass.async_block_till_done()
 
 
 def shown(hass: HomeAssistant) -> int | None:
@@ -733,11 +744,36 @@ async def test_light_turns_on_and_off(
     await call(hass, "light", "turn_off", LIGHT)
     assert shown(hass) is None
     [player] = players
-    assert GAMMA is not None
     usual, full, low, off = player.fades
-    assert (full, low, off) == (205, 2, 0)  # 204 isn't in the gamma table
-    assert abs(usual - 0.8 * 173) <= 1 and usual in GAMMA
+    assert (full, low, off) == (205, 0.25, 0)  # 204 isn't in the gamma table
+    assert usual == level(173, 80) == 114
     assert (player.kw["usual"], player.kw["maximum"]) == (usual, full)
+
+
+async def test_dimmest_steps(
+    hass: HomeAssistant, players: list[FakePlayer], light: FakeLight
+) -> None:
+    """Each percent is a step, which shows as asked for, and close to that after a restart."""
+    entry = await setup_entry(hass)
+    await configure(hass, 80, 1)
+    for percent, expected in enumerate((0.25, 0.5, 1, 1.5, 2.5, 3), 1):
+        await call(hass, "light", "turn_on", LIGHT, brightness_pct=percent)
+        asked = shown(hass)
+        assert asked == round(2.55 * percent)
+        assert players[-1].fades[-1] == expected
+        light.state = holding(expected)
+        await end(hass, players[-1])
+        assert shown(hass) == asked
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        await call(hass, "number", "set_value", MAXIMUM, value=80)
+        after = shown(hass)
+        assert after is not None and round(after / 2.55) == percent
+    light.state = plain(0, 0, 0, 0, on=False)
+    await look(hass)
+    await call(hass, "number", "set_value", USUAL, value=1)
+    await call(hass, "light", "turn_on", LIGHT)
+    assert players[-1].fades == [0.25] and shown(hass) == 3
 
 
 async def test_light_that_is_off_stays_alone(
@@ -756,12 +792,18 @@ async def test_light_during_a_sunrise(
     await setup_entry(hass)
     await configure(hass, 80, 68)
     await call(hass, DOMAIN, "start_sunrise", SWITCH)
-    assert shown(hass) == 2 and state(hass, SWITCH) == "on"
+    assert shown(hass) == 3 and state(hass, SWITCH) == "on"
     [player] = players
-    player.progress(0.8, 101.5)
-    assert shown(hass) == 128
+    player.progress(0.1, 0.04)
+    assert shown(hass) == 3
     await call(hass, "light", "turn_on", LIGHT)
-    assert shown(hass) == 128 and state(hass, SWITCH) == "off"
+    assert shown(hass) == 3 and player.fades[-1] == 0.25
+
+    await call(hass, DOMAIN, "start_sunrise", SWITCH)
+    player.progress(0.8, 101.5)
+    assert shown(hass) == 161
+    await call(hass, "light", "turn_on", LIGHT)
+    assert shown(hass) == 161 and state(hass, SWITCH) == "off"
     assert state(hass, OUTCOME) == "interrupted" and abs(player.fades[-1] - 102) <= 1
 
     await call(hass, DOMAIN, "start_sunrise", SWITCH)
@@ -787,9 +829,10 @@ async def test_light_during_a_sunrise(
         (
             "turn_on",
             {"brightness": 100},
-            {"bri": reachable(100, GAMMA), "tt": 7, "bs": 0},
+            {"bri": level(100), "tt": 7, "bs": 0},
             100,
         ),
+        ("turn_on", {"brightness": 3}, {"bri": 1, "tt": 7, "bs": 0}, 3),
         ("turn_off", {}, {"on": False, "tt": 14, "bs": 0}, None),
         ("turn_on", {}, {"on": True, "bri": 255, "tt": 7, "bs": 5}, 255),
     ],
@@ -806,13 +849,18 @@ async def test_effects_are_faded_by_wled(
     """An effect keeps its colors when its brightness changes; just turning on brings warm white."""
     light.state = {**STATE, "on": True}
     await setup_entry(hass)
-    assert shown(hass) == 77
+    before = shown(hass)
+    assert before is not None and abs(level(before) - 77) <= 1
     await call(hass, "light", service, LIGHT, **data)
     assert players == [] and shown(hass) == brightness
     [body] = light.posts
     assert post.items() <= body.items()
     assert ("seg" in body) is (service == "turn_on" and not data)
-    light.deaf = True
+    if "seg" not in body:
+        light.state.update(body)
+        await look(hass)
+        assert shown(hass) == brightness
+    light.state["on"] = light.deaf = True
     with pytest.raises(HomeAssistantError, match="Could not reach the WLED device"):
         await call(hass, "light", service, LIGHT, **data)
 
@@ -837,13 +885,12 @@ async def test_light_follows_wled(
     light.state = plain(0, 0, 0, 255, bri=139)
     hass.states.async_set(main, "on")
     await hass.async_block_till_done()
-    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=2))
-    await hass.async_block_till_done()
-    assert shown(hass) == 139
+    await look(hass, 2)
+    current = shown(hass)
+    assert current is not None and abs(level(current) - 139) <= 1
 
     light.state = plain(0, 0, 0, 0, on=False)
-    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=40))
-    await hass.async_block_till_done()
+    await look(hass)
     assert shown(hass) is None
 
     await call(hass, "light", "turn_on", LIGHT, brightness=200)
@@ -894,15 +941,23 @@ async def test_new_maximum_shows_at_once(
     assert shown(hass) == 255
 
     light.state = plain(0, 0, 0, 255, bri=100)
-    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=40))
-    await hass.async_block_till_done()
-    assert shown(hass) == 167  # of a maximum of 153
+    await look(hass)
+    kept = shown(hass)
+    assert kept is not None and abs(level(kept, 60) - 100) <= 1
     await call(hass, "number", "set_value", MAXIMUM, value=80)
-    assert players[-1].fades == [reachable(134, GAMMA)] and shown(hass) == 167
+    assert players[-1].fades == [level(kept, 80)] and shown(hass) == kept
+    light.state = holding(level(kept, 80))
+    await end(hass, players[-1])
 
-    await call(hass, "light", "turn_off", LIGHT)
-    await call(hass, "number", "set_value", MAXIMUM, value=50)
-    assert len(players) == 2 and players[-1].fades[-1] == 0 and shown(hass) is None
+    light.state["on"] = False
+    await look(hass, 80)
+    await call(hass, "number", "set_value", MAXIMUM, value=70)
+    assert len(players) == 2 and shown(hass) is None
+    light.state["on"] = True
+    await look(hass, 120)
+    brighter = shown(hass)
+    assert brighter is not None and brighter > kept
+    assert abs(level(brighter, 70) - level(kept, 80)) <= 1
 
 
 async def test_new_maximum_during_and_after_a_sunrise(
@@ -915,18 +970,20 @@ async def test_new_maximum_during_and_after_a_sunrise(
     [player] = players
     assert player.kw["maximum"] == 205 and player.params.peak == 0.8
     player.progress(0.8, 101.5)
-    assert shown(hass) == 128
+    assert shown(hass) == 161
     await call(hass, "number", "set_value", MAXIMUM, value=40)
-    assert player.limits == [reachable(102, GAMMA)] and player.fades == []
-    assert shown(hass) == 128 and state(hass, SWITCH) == "on"
+    assert player.limits == [level(255, 40)] and player.fades == []
+    now = shown(hass)
+    assert now is not None and abs(level(now, 40) - 50) <= 1
+    assert state(hass, SWITCH) == "on"
     light.state = plain(154, 154, 154, 154)
     await finish(hass, player)
     assert shown(hass) == 255
 
     await call(hass, "number", "set_value", MAXIMUM, value=60)
     player = players[-1]
-    assert player.kw["maximum"] == reachable(102, GAMMA)
-    assert player.limits == [reachable(153, GAMMA)] and player.fades == []
+    assert player.kw["maximum"] == level(255, 40)
+    assert player.limits == [level(255, 60)] and player.fades == []
     assert shown(hass) == 255 and state(hass, OUTCOME) == "completed"
 
 

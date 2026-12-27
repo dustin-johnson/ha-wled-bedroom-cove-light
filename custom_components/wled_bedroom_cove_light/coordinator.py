@@ -6,7 +6,6 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import partial
 import logging
-import math
 from typing import Any, override
 
 from homeassistant.components.light import DOMAIN as LIGHT_DOMAIN
@@ -41,7 +40,7 @@ from .const import (
     ISSUE_STREAM_BLOCKED,
     WLED_DOMAIN,
 )
-from .picture import level_of
+from .dimmer import Scale
 from .player import Outcome, Player, RunSpec
 from .sunrise import Params, Renderer
 from .wled import (
@@ -54,7 +53,6 @@ from .wled import (
     WledNotLive,
     gamma_table,
     probe,
-    reachable,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -92,7 +90,7 @@ def _failure(key: str, **placeholders: str) -> UpdateFailed:
 class CoveLightData:
     """What the entities show."""
 
-    level: int = 0  # drive of the white LEDs out of 255, or what would be as bright
+    level: float = 0.0  # drive of the white LEDs out of 255, or what would be as bright
     sunrise_progress: float | None = None  # 0..1 while one runs
     last_sunrise: Outcome | None = None
 
@@ -140,7 +138,8 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
             translation_placeholders={"name": entry.title},
         )
         self._gamma: list[int] | None = None
-        self._asked = 0  # brightness the light was last set to
+        self._levels = [0.0, 1.0]  # of warm white that the light can show
+        self._asked = (0, 0.0)  # brightness it was last set to, and the level for that
         self._player: Player | None = None
         self._drawing: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
@@ -161,25 +160,23 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
     @property
     def brightness(self) -> int:
         """Brightness of the light out of 255: as it was asked for, while that's what it shows."""
-        level = self.data.level
-        return self._asked if self._as_asked else self._brightness(level)
-
-    @property
-    def _as_asked(self) -> bool:
-        return self._level(self._asked) == self.data.level
+        asked, level = self._asked
+        shown = self.data.level
+        return asked if level == shown else self._scale.brightness(shown)
 
     @property
     def _usual(self) -> int:
         return max(1, round(255 * self.settings.turn_on_pct / 100))
 
-    def _level(self, brightness: int) -> int:
-        if not brightness:
-            return 0
-        level = max(1, round(brightness * self.settings.maximum_pct / 100))
-        return reachable(level, self._gamma)
+    @property
+    def _scale(self) -> Scale:
+        return Scale(self._levels, round(255 * self.settings.maximum_pct / 100))
 
-    def _brightness(self, level: int) -> int:
-        return min(255, math.ceil(level * 100 / self.settings.maximum_pct))
+    def _level(self, brightness: int) -> float:
+        return self._scale.level(brightness)
+
+    def _lit(self, level: float) -> float:
+        return max(level, self._levels[1])
 
     def client(self, host: str) -> WledClient:
         """A client for the light, on Home Assistant's shared HTTP session."""
@@ -192,9 +189,11 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
 
     async def _async_strip(self, client: WledClient) -> Strip:
         try:
-            return Strip(await client.state(), self._gamma)
+            strip = Strip(await client.state(), self._gamma)
         except WledError as err:
             raise _failure("cannot_connect", host=client.host) from err
+        self._levels = strip.levels
+        return strip
 
     @override
     async def _async_setup(self) -> None:
@@ -219,11 +218,7 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
         if self._player is None:
             strip = await self._async_strip(self._reach())
             if self._player is None:
-                segments = list(strip.segments.values())
-                level = level_of(strip.picture, segments, self.weights)
-                return replace(
-                    self.data, level=strip.bri if strip.effect else round(level)
-                )
+                return replace(self.data, level=strip.level(self.weights))
         return self.data
 
     @callback
@@ -263,21 +258,23 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
         if settings.maximum_pct != old.maximum_pct:
             await self._async_limit(brightness, before)
 
-    async def _async_limit(self, brightness: int, before: int) -> None:
+    async def _async_limit(self, brightness: int, before: float) -> None:
         """Have what shows follow from the maximum it was drawn with to the one that's set."""
         async with self._lock:
             if self._player is None and not brightness:
+                self._async_show(0, 0.0)
                 return
             if (player := await self._async_take(brightness, before)) is None:
                 return
             maximum = self._level(255)
             player.limit(maximum)
             if not player.warm:
-                level = max(1, round(self.data.level * maximum / before))
+                level = self.data.level * maximum / before
                 self.async_set_updated_data(replace(self.data, level=level))
             elif player.goal:
-                player.fade(self._level(brightness))
-                self._async_show(brightness)
+                level = self._level(brightness)
+                player.fade(level)
+                self._async_show(brightness, level)
             else:
                 return
             self._async_draw(player)
@@ -288,14 +285,15 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
             if (player := await self._async_take(brightness)) is None:
                 return
             if brightness is None:
-                kept = max(1, self._brightness(round(player.level)))
+                kept = self._scale.brightness(self._lit(player.level))
                 brightness = self._usual if player.warm else kept
-            player.fade(self._level(brightness))
-            self._async_show(brightness)
+            level = self._level(brightness)
+            player.fade(level)
+            self._async_show(brightness, level)
             self._async_draw(player)
 
     async def _async_take(
-        self, brightness: int | None, maximum: int | None = None
+        self, brightness: int | None, maximum: float | None = None
     ) -> Player | None:
         """Who draws now, or a new player; None if WLED does it, or there's nothing to do."""
         if self._player is not None:
@@ -306,7 +304,7 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
             await self._async_fade_effect(client, strip, brightness)
             return None
         if brightness == strip.bri == 0:
-            self._async_show(0)
+            self._async_show(0, 0.0)
             return None
         return self._new_player(client, strip, maximum)
 
@@ -317,16 +315,19 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
         state: Json
         if brightness is None:
             brightness = self._usual
-            state = {**strip.white(self._level(brightness)), "tt": 7, "bs": 5}
+            level = self._level(brightness)
+            state = {**strip.white(level), "tt": 7, "bs": 5}
         elif brightness:
-            state = {"bri": self._level(brightness), "tt": 7, "bs": 0}
+            level = max(1, round(self._level(brightness)))
+            state = {"bri": level, "tt": 7, "bs": 0}
         else:
+            level = 0
             state = {"on": False, "tt": 14, "bs": 0}
         try:
             await client.post(state)
         except WledError as err:
             raise _failure("cannot_connect", host=client.host) from err
-        self._async_show(brightness)
+        self._async_show(brightness, level)
 
     async def async_start_sunrise(
         self,
@@ -360,7 +361,7 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
                 RunSpec(duration_s=duration_s, hold_s=hold_s),
             )
             self.async_set_updated_data(
-                replace(self.data, level=1, sunrise_progress=0.0)
+                replace(self.data, level=self._lit(0.0), sunrise_progress=0.0)
             )
             self._async_draw(player)
 
@@ -371,12 +372,12 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
             self._player.stop()
 
     @callback
-    def _async_show(self, brightness: int) -> None:
-        self._asked = brightness
-        self.async_set_updated_data(replace(self.data, level=self._level(brightness)))
+    def _async_show(self, brightness: int, level: float) -> None:
+        self._asked = (brightness, level)
+        self.async_set_updated_data(replace(self.data, level=level))
 
     def _new_player(
-        self, client: WledClient, strip: Strip, maximum: int | None = None
+        self, client: WledClient, strip: Strip, maximum: float | None = None
     ) -> Player:
         return Player(
             client,
@@ -432,7 +433,7 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
     @callback
     def _async_on_progress(self, progress: float) -> None:
         assert self._player is not None
-        level = max(1, round(self._player.level))
+        level = self._lit(self._player.level)
         self.async_set_updated_data(
             replace(self.data, level=level, sunrise_progress=progress)
         )
@@ -440,7 +441,7 @@ class CoveLightCoordinator(DataUpdateCoordinator[CoveLightData]):
     @callback
     def _async_on_end(self, outcome: Outcome) -> None:
         assert self._player is not None
-        level = round(self._player.goal)
+        level = self._player.goal
         self.async_set_updated_data(
             replace(self.data, level=level, sunrise_progress=None, last_sunrise=outcome)
         )

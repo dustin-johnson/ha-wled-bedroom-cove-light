@@ -9,27 +9,25 @@ from typing import Any
 import pytest
 
 from custom_components.wled_bedroom_cove_light import fade, player
+from custom_components.wled_bedroom_cove_light.dimmer import closest, warm
+from custom_components.wled_bedroom_cove_light.picture import Segment
 from custom_components.wled_bedroom_cove_light.player import Outcome, Player, RunSpec
 from custom_components.wled_bedroom_cove_light.sunrise import Params, Renderer
-from custom_components.wled_bedroom_cove_light.wled import (
-    WledError,
-    WledNotLive,
-    reachable,
-)
+from custom_components.wled_bedroom_cove_light.wled import WledError, WledNotLive
 
-from .conftest import GAMMA, STATE, FakeWled, plain
+from .conftest import LEVELS, STATE, FakeWled, holding, plain
 
 DARK = bytes(32)
-HALF = reachable(128, GAMMA)
+HALF = int(closest(128, LEVELS))
 QUICK = {
     fade: {"ON_S": 0.2, "OFF_S": 0.3, "STEP_S": 0.15, "SPAN_S": 0.1},
     player: {"LINGER_S": 0.15, "SETTLE_S": 0.06, "EFFECT_OFF_S": 0.02},
 }
 
 
-def white(level: int) -> bytes:
-    """Warm white all over, as close to a level as WLED's gamma allows."""
-    return bytes((0, 0, 0, reachable(level, GAMMA))) * 8
+def white(level: float) -> bytes:
+    """Warm white, as close to a level as WLED's gamma allows."""
+    return warm([Segment(0, 4), Segment(4, 4)], closest(level, LEVELS), 32)
 
 
 def sunrise(peak: float = 1.0) -> Callable[..., Renderer]:
@@ -48,7 +46,7 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> None:
 class Draw:
     """A player at work on the fake device, with what it reported."""
 
-    def __init__(self, wled: FakeWled, maximum: int = 255) -> None:
+    def __init__(self, wled: FakeWled, maximum: int = 255, usual: float = 139) -> None:
         """Take the strip as it is."""
         self.wled = wled
         self.progress: list[float] = []
@@ -57,7 +55,7 @@ class Draw:
             wled.client(),
             wled.strip,
             maximum=maximum,
-            usual=139,
+            usual=usual,
             on_progress=self.progress.append,
             on_end=self.ended.append,
         )
@@ -66,7 +64,7 @@ class Draw:
         """Run in the background."""
         return asyncio.create_task(self.player.run())
 
-    async def fade(self, level: int) -> None:
+    async def fade(self, level: float) -> None:
         """Fade and wait until WLED has the light back."""
         self.player.fade(level)
         await self.player.run()
@@ -111,6 +109,35 @@ async def test_changes_brightness_right_away(wled: FakeWled) -> None:
     ]
     assert wled.lit[0] == white(139) and wled.lit[-1] == white(20)
     assert is_steady(levels(wled)) and len({*wled.lit}) > 8
+
+
+@pytest.mark.parametrize("start", [0, 0.25, 0.5, 1, 2.5, 20])
+@pytest.mark.parametrize("goal", [0, 0.25, 0.5, 1, 1.5, 20])
+async def test_dimmest_steps(wled: FakeWled, start: float, goal: float) -> None:
+    """WLED holds them all by itself, and no pixel flickers on the way."""
+    await Draw(wled).fade(start)
+    assert wled.lit[-1] == white(start)
+    wled.lit = wled.lit[-1:]
+    await Draw(wled).fade(goal)
+    assert wled.lit[-1] == wled.strip.picture == white(goal)
+    assert not wled.live and wled.state["lor"] == 0 and not wled.strip.effect
+    for pixel in range(3, 32, 4):
+        assert is_steady([picture[pixel] for picture in wled.lit])
+
+
+async def test_half_a_strip_with_grouped_pixels(wled: FakeWled) -> None:
+    """Only the step that needs single pixels changes how WLED groups and colors them."""
+    kept = {"grp": 2, "of": 1, "pal": 5}
+    state = holding(100)
+    state["seg"][1].update(kept)
+    wled.become(state)
+    await Draw(wled).fade(0.5)
+    assert kept.items() <= wled.state["seg"][1].items()
+    assert wled.lit[-1] == white(0.5)
+    await Draw(wled).fade(0.25)
+    assert [wled.state["seg"][1][k] for k in kept] == [1, 0, 0]
+    assert wled.lit[-1] == white(0.25)
+    assert is_steady(levels(wled))
 
 
 async def test_turns_off(wled: FakeWled) -> None:
@@ -215,6 +242,8 @@ async def test_sunrise_waits_for_the_dark(wled: FakeWled) -> None:
         plain(0, 0, 0, 200),
         plain(0, 0, 0, 255, bri=139),
         plain(200, 200, 200, 200),
+        holding(0.25),
+        holding(1.5),
         {**STATE, "on": True},
     ],
 )
@@ -234,6 +263,7 @@ async def test_stop_goes_back(wled: FakeWled, state: dict[str, Any]) -> None:
     assert not wled.live and wled.state["on"] is state["on"]
     assert all(abs(a - b) <= 1 for a, b in zip(wled.lit[-1], before, strict=True))
     assert wled.strip.effect is (state["seg"][0]["fx"] != 0 and state["on"])
+    assert max(before) > 2 or wled.lit[-1] == before
 
 
 async def test_nothing_gets_above_the_maximum(wled: FakeWled) -> None:
@@ -247,12 +277,15 @@ async def test_nothing_gets_above_the_maximum(wled: FakeWled) -> None:
     assert max(max(picture) for picture in wled.lit) == HALF
 
 
-async def test_wled_turns_on_within_the_maximum(wled: FakeWled) -> None:
+@pytest.mark.parametrize(("usual", "level"), [(139, 100), (20, 20), (0.25, 0.25)])
+async def test_wled_turns_on_within_the_maximum(
+    wled: FakeWled, usual: float, level: float
+) -> None:
     """The level left for WLED to turn on at by itself isn't above it either."""
     wled.become(plain(0, 0, 0, 200))
-    await Draw(wled, 100).fade(0)
+    await Draw(wled, 100, usual).fade(0)
     wled.state["on"] = True
-    assert wled.strip.picture == white(100)
+    assert wled.strip.picture == white(level)
 
 
 @pytest.mark.parametrize(
@@ -449,6 +482,7 @@ async def test_device_goes_away(
 async def test_cancelling_leaves_the_light_in_order(wled: FakeWled) -> None:
     """When Home Assistant stops, a fade jumps to its end and a sunrise goes back."""
     for ask, goal in (
+        (lambda p: p.fade(0.25), white(0.25)),
         (lambda p: p.fade(200), white(200)),
         (lambda p: p.play(sunrise(), RunSpec(duration_s=60)), white(200)),
         (lambda p: p.fade(0), DARK),

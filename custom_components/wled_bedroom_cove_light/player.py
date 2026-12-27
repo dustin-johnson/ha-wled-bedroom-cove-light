@@ -133,8 +133,8 @@ class Player:
         strip: Strip,
         *,
         weights: Rgbw = DEFAULT_LUX,
-        maximum: int = 255,
-        usual: int = 255,
+        maximum: float = 255,
+        usual: float = 255,
         on_progress: Callable[[float], None] = lambda _: None,
         on_end: Callable[[Outcome], None] = lambda _: None,
     ) -> None:
@@ -155,7 +155,7 @@ class Player:
         self._frame = strip.picture  # what the strip shows
         self._fade = self._rest()
         self._playing: _Playing | None = None
-        self._before: Json | int = 0  # what a stopped animation goes back to
+        self._before: Json | float = 0.0  # what a stopped animation goes back to
         self._after: Json | None = None  # what WLED shows once the strip is dark
         self._plain = strip.plain  # WLED holds the picture as plain colors
         self._live = False
@@ -179,13 +179,13 @@ class Player:
         """Whether the strip shows warm white or nothing, as opposed to an animation or another color."""
         return self._playing is None and self._fade.on is not None
 
-    def fade(self, level: int) -> None:
+    def fade(self, level: float) -> None:
         """Fade to warm white at a level out of 255, or to off. This ends an animation."""
         self._end(Outcome.INTERRUPTED)
         self._after = None
         self._ask(level)
 
-    def limit(self, maximum: int) -> None:
+    def limit(self, maximum: float) -> None:
         """Change the maximum; an animation or a color keeps its share of it, warm white needs a new level."""
         self._asked, self._settled = _now(), False
         self._maximum.aim(maximum, self._asked)
@@ -201,7 +201,7 @@ class Player:
         elif strip.effect or fade.on is None:
             self._before = strip.saved
         else:
-            self._before = round(fade.goal)
+            self._before = fade.goal
         self._playing = _Playing(animation=animate(self._segments), spec=spec)
         self._ask(0)
 
@@ -243,13 +243,13 @@ class Player:
     def _rest(self) -> Fade:
         return Fade(self._segments, self._frame, self._weights, self._maximum.goal)
 
-    def _ask(self, level: int) -> None:
+    def _ask(self, level: float) -> None:
         self._asked = _now()
         self._fade.aim(self._strip.reachable(self._within(level)), self._asked)
         self._settled = False
 
-    def _within(self, level: int) -> int:
-        return min(level, round(self._maximum.goal))
+    def _within(self, level: float) -> float:
+        return min(level, self._maximum.goal)
 
     def _end(self, outcome: Outcome, *, back: bool = False) -> None:
         playing, self._playing = self._playing, None
@@ -261,11 +261,11 @@ class Player:
             self._on_end(outcome)
 
     def _go_back(self) -> None:
-        if isinstance(self._before, int):
-            self._ask(self._before)
-        else:
+        if isinstance(self._before, dict):
             self._after = self._before
             self._ask(0)
+        else:
+            self._ask(self._before)
 
     async def _enter(self) -> None:
         """Start the stream on the picture that's there."""

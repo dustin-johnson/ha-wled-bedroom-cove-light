@@ -2,16 +2,20 @@
 
 import asyncio
 from enum import StrEnum
+import itertools
 from typing import Any
 
 import aiohttp
 from yarl import URL
 
-from .picture import Segment
+from .dimmer import closest, lasting, warm, warm_level
+from .picture import Rgbw, Segment, level_of
 
 DDP_PORT = 4048
 DDP_MAX_DATA = 1440  # 360 RGBW pixels per packet
 BLACK = [0, 0, 0, 0]
+PATTERN = 83  # effect Solid Pattern: sx + 1 pixels in the first color, ix + 1 in the second, ...
+PATTERN_MAX = 256
 
 type Json = dict[str, Any]
 
@@ -142,13 +146,21 @@ def color_input_for(level: int, table: list[int] | None) -> int:
     return min(range(256), key=lambda x: (abs(table[x] - level), -x))
 
 
-def reachable(level: int, table: list[int] | None) -> int:
-    """The level closest to `level` that a plain color can show."""
-    return level if table is None else table[color_input_for(level, table)]
+def _dark_middle(seg: Json) -> tuple[int, int] | None:
+    """Where a segment that's lit at both ends, as `Strip` leaves it, is dark; None for any other effect."""
+    ends, dark = seg.get("sx", 0) + 1, seg.get("ix", 0) + 1
+    if (
+        seg.get("fx") != PATTERN
+        or seg["stop"] - seg["start"] != 2 * ends + dark
+        or [seg.get(k) for k in ("pal", "grp", "spc", "of")] != [0, 1, 0, 0]
+        or any(seg["col"][1])
+    ):
+        return None
+    return seg["start"] + ends, seg["start"] + ends + dark
 
 
 class Strip:
-    """What WLED shows by itself, and the states that make it show plain colors."""
+    """What WLED shows by itself, and the states that make it show plain colors or a half lit strip."""
 
     def __init__(self, state: Json, gamma: list[int] | None) -> None:
         """Read /json/state; `gamma` is the device's color gamma table."""
@@ -159,11 +171,17 @@ class Strip:
         self.segments = {
             s["id"]: Segment(s["start"], s["stop"] - s["start"]) for s in segs
         }
+        last = segs[-1]["stop"] - segs[-1]["start"]
+        self.levels = lasting(  # of warm white that WLED can show
+            set(gamma or range(256)), len(segs), halved=3 <= last <= 2 * PATTERN_MAX
+        )
         self.saved: Json = {k: state[k] for k in ("on", "bri", "seg")}
         self.bri: int = state["bri"] if state["on"] else 0
         lit = [s for s in segs if self.bri and s.get("on", True)]
         # an effect, or single pixels someone set; only WLED knows what they look like
-        self.effect = any(s.get("fx") or s.get("frz") for s in lit)
+        self.effect = any(
+            s.get("frz") or (s.get("fx") and not _dark_middle(s)) for s in lit
+        )
         # whether it's plain colors at full brightness already, so that a stream can start right away
         self.plain = (
             self.bri == 255
@@ -177,6 +195,9 @@ class Strip:
                 start, stop = 4 * s["start"], 4 * s["stop"]
                 color = self._shown(s["col"][0], s.get("bri", 255))
                 picture[start:stop] = color * (s["stop"] - s["start"])
+                if middle := _dark_middle(s):
+                    start, stop = middle
+                    picture[4 * start : 4 * stop] = bytes(4 * (stop - start))
         self.picture = bytes(picture)  # RGBW as the LEDs get it
 
     def _shown(self, color: list[int], bri: int) -> bytes:
@@ -185,19 +206,30 @@ class Strip:
             levels = [self._gamma[v] for v in levels]
         return bytes(round(v * self.bri / 255) for v in levels)
 
-    def reachable(self, level: int) -> int:
-        """The level closest to `level` that a plain color can show."""
-        return reachable(level, self._gamma)
+    def level(self, weights: Rgbw) -> float:
+        """The level of warm white that's as bright, or the brightness of an effect."""
+        if self.effect:
+            return self.bri
+        segments = list(self.segments.values())
+        white = warm_level(segments, self.picture)
+        return level_of(self.picture, segments, weights) if white is None else white
+
+    def reachable(self, level: float) -> float:
+        """The level of warm white closest to `level` that WLED can show."""
+        return closest(level, self.levels)
 
     def colors(self, picture: bytes) -> Json:
-        """The state that shows a picture with a single color per segment, at full brightness."""
+        """The state that shows a picture with a single color per segment, at full brightness.
+
+        A segment may also have its color at both ends only.
+        """
         return {
             "on": True,
             "bri": 255,
             "tt": 0,
             "lor": 0,
             "seg": [
-                self._segment(i, picture[4 * s.start : 4 * s.start + 4])
+                self._segment(i, picture[4 * s.start : 4 * (s.start + s.length)])
                 for i, s in self.segments.items()
             ],
         }
@@ -207,24 +239,30 @@ class Strip:
         most = self.bri if self.effect else max(self.picture)
         return round(self.bri * min(1.0, maximum / most))
 
-    def white(self, level: int) -> Json:
+    def white(self, level: float) -> Json:
         """The state that shows warm white at a level."""
-        return self.colors(bytes((0, 0, 0, level)) * (len(self.picture) // 4))
+        return self.colors(warm(self.segments.values(), level, len(self.picture)))
 
-    def off(self, level: int) -> Json:
+    def off(self, level: float) -> Json:
         """The state that's off, ends the stream, and turns on as warm white at a level."""
         return {**self.white(level), "on": False, "live": False}
 
-    def _segment(self, i: int, color: bytes) -> Json:
-        col = [color_input_for(c, self._gamma) for c in color]
-        return {
+    def _segment(self, i: int, picture: bytes) -> Json:
+        pixels = list(itertools.batched(picture, 4, strict=True))
+        color, dark = pixels[0], pixels.count((0, 0, 0, 0))
+        state = {
             "id": i,
             "on": True,
             "bri": 255,
             "fx": 0,
             "frz": False,
-            "col": [col, BLACK, BLACK],
+            "col": [[color_input_for(c, self._gamma) for c in color], BLACK, BLACK],
         }
+        if any(color) and dark:
+            ends = (len(pixels) - dark) // 2
+            state |= {"fx": PATTERN, "sx": ends - 1, "ix": dark - 1, "pal": 0}
+            state |= {"grp": 1, "spc": 0, "of": 0}
+        return state
 
 
 def check_device(info: Json, cfg: Json) -> set[Problem]:

@@ -19,14 +19,22 @@ this integration draws every fade itself:
 - **On and off spread from the middle** of each segment to its ends.
 - **Brightness glides evenly to the eye**, and by itself: what's lit already goes to a new brightness while the
   rest still spreads.
+- **There's more room at the dim end.** Equal steps of light look large when it's dim and tiny when it's bright, so
+  brightness follows a curve, from the dimmest light the strip can show at 1% to the maximum at 100%. 50% is about a
+  third of the light.
+- **1% is really dim.** Below the lowest level of all LEDs, the segments go out one after the other. With two of
+  them, only the last one is on at 2%, and only its two ends at 1%, as if it were halfway to off. A little above
+  that, the last segment can be a level ahead of the other, which makes the steps finer.
 - **A new command takes over from whatever shows at that moment**, however quickly they come.
 - **During or after a sunrise**, a brightness fades to warm white at that brightness. Just turning the light on
   keeps the brightness the sunrise has reached.
 - **Nothing goes above the Maximum brightness**: not the light at 100%, not a sunrise, and not what comes back
   after one. Set it once to keep the LEDs from getting too hot. A new maximum shows at once, whatever is on.
 
-When a fade is done, WLED shows the result as an ordinary solid color. WLED's own effects keep their colors when
-the brightness changes. WLED fades those, since only it knows what they look like.
+When a fade is done, WLED shows the result by itself, so nothing depends on Home Assistant until the next change. It's
+an ordinary solid color, except at 1%: two lit ends are WLED's *Solid Pattern* effect, for which the segment's palette,
+grouping, spacing and offset go back to their defaults. WLED's own effects keep their colors when the brightness
+changes. WLED fades those, since only it knows what they look like.
 
 The maximum is a limit for each color channel. A sunrise ends with all four of them on, so it heats the strip more
 than warm white does at the same maximum. If that's too much, lower the *Sunrise peak brightness*. What you set in
@@ -230,6 +238,7 @@ Under `custom_components/wled_bedroom_cove_light/`, each part has one job:
 | File | |
 | --- | --- |
 | `fade.py`, `sunrise.py` | Only make pictures, from numbers. They don't know of each other, WLED or Home Assistant. |
+| `dimmer.py` | What a brightness means: a level of warm white, and which pixels show it when it's less than one level of them all. |
 | `picture.py` | What a picture is, and how bright it looks. |
 | `player.py` | The one owner of the strip while something moves on it: takes it over as it is, plays pictures within the maximum brightness, and leaves WLED with the result. |
 | `wled.py` | WLED's JSON API and realtime input. |

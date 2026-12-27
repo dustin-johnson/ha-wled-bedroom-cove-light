@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 import math
 
+from .dimmer import pixels, warm_level
 from .picture import Rgbw, Segment, level_of
 
 EYE = 2.2  # light = what the eye sees ** EYE
@@ -12,7 +13,6 @@ EDGE = 0.3  # width of the spreading edge, as a share of the way
 STEP_S = 0.45  # the shortest change of brightness
 SPAN_S = 0.7  # and what one from dark to full takes on top
 SETTLED = 4.74  # rate * seconds after which a glide is 95 % there
-GOLDEN = 0.6180339887498949  # spreads the rounding of neighbouring pixels evenly
 
 
 def _seen(level: float) -> float:
@@ -56,7 +56,7 @@ class Glide:
         """The level now, exactly the goal once the rest is too small to see."""
         seen = max(0.0, _seen(self.goal) + self._at(now)[0])
         level = 255.0 * math.pow(seen, EYE)
-        near = max(0.1, 0.005 * self.goal)
+        near = max(0.02, 0.005 * self.goal)
         return self.goal if abs(level - self.goal) <= near else level
 
 
@@ -72,28 +72,18 @@ class Fade:
     ) -> None:
         """Rest on a picture; `maximum` is the most any channel gets on the way to another."""
         self._segments = segments
-        self._pixels = [
-            (
-                4 * (seg.start + i),
-                abs(2 * i - seg.length + 1) / max(1, seg.length - 1),
-                (seg.start + i + 0.5) * GOLDEN % 1.0,
-            )
-            for seg in segments
-            for i in range(seg.length)
-        ]
+        self._pixels = pixels(segments)
         self._weights = weights
         self._maximum = maximum
         self._top = max(maximum, *picture)  # it may start from more
         self._picture: Sequence[float] = picture
         self._light = [1.0] * len(self._pixels)  # of each pixel it starts from
-        colors = {picture[k : k + 4] for k, _, _ in self._pixels}
-        white = max(max(c) for c in colors)
-        if colors == {bytes((0, 0, 0, white))}:
-            self._level = float(white)
-            self.on: bool | None = white > 0
+        self.on: bool | None = None  # neither warm white nor dark
+        if (level := warm_level(segments, picture)) is None:
+            level = level_of(picture, segments, weights)
         else:
-            self._level = level_of(picture, segments, weights)
-            self.on = None  # neither warm white nor dark
+            self.on = level > 0
+        self._level = level
         self._glide = Glide(self._level)
         self._turned = -math.inf
 
@@ -102,22 +92,24 @@ class Fade:
         """The level it leads to."""
         return self._glide.goal
 
-    def aim(self, goal: int, now: float) -> None:
+    def aim(self, goal: float, now: float) -> None:
         """Head for a level out of 255, 0 for off."""
         on, level, drawn = goal > 0, self._glide.level(now), self._drawn(now)
         seconds = None if on else OFF_S
         if on is not self.on:
-            if on and not level:
-                seconds = ON_S
+            if on and not any(self.frame(now)):
+                level = min(goal, 1.0)
+                seconds, self._glide = ON_S, Glide(level)
             self._light = [1.0] * len(self._pixels)
             if on and self.on is None:
                 as_bright = self._weights[3] * level
                 self._light = [
-                    math.sumprod(drawn[k : k + 4], self._weights) / as_bright
-                    for k, _, _ in self._pixels
+                    math.sumprod(drawn[p.at : p.at + 4], self._weights) / as_bright
+                    for p in self._pixels
                 ]
             self._picture, self._level = drawn, level
-            self.on, self._turned = on, now
+            ahead = self._unchanged(level, goal) / (1.0 + EDGE)
+            self.on, self._turned = on, now - ahead * (ON_S if on else OFF_S)
         self._top = max(self._maximum, *drawn)
         self._glide.aim(goal, now, seconds)
 
@@ -134,19 +126,29 @@ class Fade:
 
     def done(self, now: float) -> bool:
         """Whether the picture is final."""
-        return (
-            now - self._turned >= (ON_S if self.on else OFF_S)
-            and self._glide.level(now) == self._glide.goal
+        return now - self._turned >= (ON_S if self.on else OFF_S) and (
+            self.on is False or self._glide.level(now) == self._glide.goal
         )
 
     def frame(self, now: float) -> bytes:
         """RGBW bytes for every pixel."""
         drawn = self._drawn(now)
         out = bytearray(len(drawn))
-        for k, _, rounding in self._pixels:
-            for c in range(k, k + 4):
-                out[c] = min(255, int(drawn[c] + rounding))
+        for pixel in self._pixels:
+            for c in range(pixel.at, pixel.at + 4):
+                out[c] = pixel.drive(drawn[c])
         return bytes(out)
+
+    def _unchanged(self, *levels: float) -> float:
+        """How far from the middle all pixels already look as at these levels, as a share of the way."""
+        changing = (
+            p.way
+            for p in self._pixels
+            for level in levels
+            if [p.drive(v) for v in self._picture[p.at : p.at + 4]]
+            != [0, 0, 0, p.drive(level)]
+        )
+        return min(changing, default=0.0)
 
     def _drawn(self, now: float) -> list[float]:
         level, shares = self._glide.level(now), self._shares(now)
@@ -156,10 +158,12 @@ class Fade:
             covered = math.sumprod(shares, self._light) / (sum(shares) or 1.0)
             white = min(self._top, level * covered)
         drawn = [0.0] * len(self._picture)
-        for (k, _, _), share in zip(self._pixels, shares, strict=True):
-            for c in range(k, k + 4):
+        for pixel, share in zip(self._pixels, shares, strict=True):
+            for c in range(pixel.at, pixel.at + 4):
                 drawn[c] = min(self._top, self._picture[c] * keep) * (1.0 - share)
-            drawn[k + 3] += white * share
+            drawn[pixel.at + 3] += share * (
+                white if white >= 1.0 else pixel.drive(white)
+            )
         return drawn
 
     def _shares(self, now: float) -> list[float]:
@@ -168,7 +172,5 @@ class Fade:
             return [0.0] * len(self._pixels)
         way = (now - self._turned) / (ON_S if self.on else OFF_S)
         front = (1.0 + EDGE) * min(1.0, way)
-        shares = (
-            min(1.0, max(0.0, (front - way) / EDGE)) for _, way, _ in self._pixels
-        )
+        shares = (min(1.0, max(0.0, (front - p.way) / EDGE)) for p in self._pixels)
         return [s * s * (3.0 - 2.0 * s) for s in shares]
