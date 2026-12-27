@@ -186,7 +186,7 @@ actions:
 
 ## Calibration
 
-The defaults are pillow-level lux readings from the author's valance, measured with one channel of the whole
+The defaults are pillow-level lux readings from the author's cove light, measured with one channel of the whole
 strip at full. Your strip, diffuser and room will differ. To measure your own, darken the room, open a light
 meter app on your phone at your pillow, and run:
 

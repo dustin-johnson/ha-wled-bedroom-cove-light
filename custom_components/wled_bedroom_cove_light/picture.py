@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 type Rgbw = tuple[float, float, float, float]
 
-# Pillow lux with one channel at 255 on the author's valance; options override it per install.
+# Pillow lux with one channel at 255 on the author's cove light; options override it per install.
 DEFAULT_LUX = (78.0, 61.0, 26.0, 97.0)
 
 
