@@ -35,12 +35,12 @@ NUMBERS = (
         device_class=NumberDeviceClass.DURATION,
         entity_category=EntityCategory.CONFIG,
         mode=NumberMode.BOX,
-        native_min_value=1,
-        native_max_value=60,
+        native_min_value=30,
+        native_max_value=3600,
         native_step=1,
-        native_unit_of_measurement=UnitOfTime.MINUTES,
-        value_fn=lambda s: s.sunrise_minutes,
-        set_fn=lambda s, v: replace(s, sunrise_minutes=v),
+        native_unit_of_measurement=UnitOfTime.SECONDS,
+        value_fn=lambda s: s.sunrise_s,
+        set_fn=lambda s, v: replace(s, sunrise_s=v),
     ),
     CoveLightNumberEntityDescription(
         key="sunrise_peak",
@@ -101,9 +101,12 @@ class CoveLightNumber(CoveLightEntity, RestoreNumber):
         if (
             last := await self.async_get_last_number_data()
         ) and last.native_value is not None:
+            value = last.native_value
+            if last.native_unit_of_measurement == UnitOfTime.MINUTES:  # until 0.7.0
+                value *= 60
             coordinator = self.coordinator
             coordinator.settings = self.entity_description.set_fn(
-                coordinator.settings, last.native_value
+                coordinator.settings, value
             )
             coordinator.async_update_listeners()
 

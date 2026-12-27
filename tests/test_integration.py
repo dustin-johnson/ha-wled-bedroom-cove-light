@@ -75,7 +75,7 @@ ENTITIES = {  # entity_id: unique_id key, name, initial state
     PREVIEW: ("sunrise_preview", "Bedroom Light Sunrise preview", "unknown"),
     MAXIMUM: ("maximum_brightness", "Bedroom Light Maximum brightness", "100.0"),
     USUAL: ("turn_on_brightness", "Bedroom Light Turn-on brightness", "100.0"),
-    DURATION: ("sunrise_duration", "Bedroom Light Sunrise duration", "15.0"),
+    DURATION: ("sunrise_duration", "Bedroom Light Sunrise duration", "900.0"),
     PEAK: ("sunrise_peak", "Bedroom Light Sunrise peak brightness", "80.0"),
     PROGRESS: ("sunrise_progress", "Bedroom Light Sunrise progress", "unknown"),
     OUTCOME: ("last_sunrise", "Bedroom Light Last sunrise", "unknown"),
@@ -453,7 +453,8 @@ async def test_entities_and_device(
     duration = hass.states.get(DURATION)
     assert duration is not None
     assert duration.attributes["device_class"] == "duration"
-    assert duration.attributes["unit_of_measurement"] == "min"
+    assert duration.attributes["unit_of_measurement"] == "s"
+    assert (duration.attributes["min"], duration.attributes["max"]) == (30, 3600)
     outcome = hass.states.get(OUTCOME)
     assert outcome is not None
     assert outcome.attributes["device_class"] == "enum"
@@ -473,11 +474,11 @@ async def test_switch_and_settings(
 ) -> None:
     """The switch plays a sunrise with the device's settings and stops it."""
     await setup_entry(hass)
-    await call(hass, "number", "set_value", DURATION, value=20)
+    await call(hass, "number", "set_value", DURATION, value=1200)
     await call(hass, "switch", "turn_on", SWITCH)
     [player] = players
     assert player.client.host == HOST
-    assert player.spec == RunSpec(duration_s=20 * 60)
+    assert player.spec == RunSpec(duration_s=1200)
     assert player.params.peak == 0.8 and player.params.weights == tuple(
         DEFAULT_CALIBRATION.values()
     )
@@ -492,7 +493,7 @@ async def test_switch_and_settings(
     assert state(hass, SWITCH) == "off" and state(hass, PROGRESS) == "unknown"
     assert state(hass, OUTCOME) == "stopped"
     await call(hass, "switch", "turn_on", SWITCH)
-    assert len(players) == 1 and player.spec == RunSpec(duration_s=20 * 60)
+    assert len(players) == 1 and player.spec == RunSpec(duration_s=1200)
     await call(hass, "switch", "turn_off", SWITCH)
     await end(hass, player)
     await call(hass, "switch", "turn_off", SWITCH)
@@ -508,15 +509,15 @@ async def test_start_action(hass: HomeAssistant, players: list[FakePlayer]) -> N
     await finish(hass, players[-1])
     assert state(hass, OUTCOME) == "completed"
     await call(hass, DOMAIN, "start_sunrise", SWITCH)
-    assert players[-1].spec == RunSpec(duration_s=15 * 60)
+    assert players[-1].spec == RunSpec(duration_s=900)
     assert players[-1].params.peak == 0.8
 
 
 async def test_preview(hass: HomeAssistant, players: list[FakePlayer]) -> None:
-    """Preview plays a one-minute sunrise, holds it, then goes back."""
+    """Preview plays a 30-second sunrise, holds it, then goes back."""
     await setup_entry(hass)
     await call(hass, "button", "press", PREVIEW)
-    assert players[-1].spec == RunSpec(duration_s=60, hold_s=5)
+    assert players[-1].spec == RunSpec(duration_s=30, hold_s=5)
 
 
 @pytest.mark.parametrize("failure", [WledError("gone"), RuntimeError("bug")])
@@ -690,7 +691,7 @@ async def test_diagnostics(
         "settings": {
             "maximum_pct": 100.0,
             "turn_on_pct": 100.0,
-            "sunrise_minutes": 15.0,
+            "sunrise_s": 900.0,
             "sunrise_peak_pct": 80.0,
         },
         "state": {"level": 0, "sunrise_progress": None, "last_sunrise": None},
@@ -968,7 +969,7 @@ async def test_new_maximum_out_of_reach(
 
 async def test_settings_are_restored(hass: HomeAssistant) -> None:
     """The numbers survive a restart, and are there before the light."""
-    values = {DURATION: 20.0, MAXIMUM: 80.0, USUAL: 68.0}
+    values = {DURATION: 1200.0, MAXIMUM: 80.0, USUAL: 68.0}
     mock_restore_cache_with_extra_data(
         hass,
         [
@@ -1000,6 +1001,21 @@ async def test_settings_are_restored(hass: HomeAssistant) -> None:
     settings = entry.runtime_data.settings
     assert (settings.maximum_pct, settings.turn_on_pct) == (80, 68)
     assert settings.sunrise_peak_pct == 80
+
+
+async def test_duration_saved_in_minutes(hass: HomeAssistant) -> None:
+    """Until 0.7.0 the duration was in minutes, and that's how it was saved."""
+    saved = {
+        "native_max_value": 60,
+        "native_min_value": 1,
+        "native_step": 1,
+        "native_unit_of_measurement": "min",
+        "native_value": 20.0,
+    }
+    mock_restore_cache_with_extra_data(hass, [(State(DURATION, "20.0"), saved)])
+    entry = await setup_entry(hass)
+    assert state(hass, DURATION) == "1200.0"
+    assert entry.runtime_data.settings.sunrise_s == 1200
 
 
 async def test_no_segments(hass: HomeAssistant, light: FakeLight) -> None:

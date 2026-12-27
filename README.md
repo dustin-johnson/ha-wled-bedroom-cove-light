@@ -93,8 +93,8 @@ Each light gets a device named after it, such as *Bedroom Light*, with these ent
 | **Maximum brightness** (number) | The most any color channel gets, whatever the light shows, in percent of full drive, 10–100. It's what the light at 100% gets. Default 100. |
 | **Turn-on brightness** (number) | Brightness of the light when it's turned on without one, 1–100%. Default 100. |
 | **Sunrise** (switch) | On while a sunrise is running. Turn on to start one now; turn off to stop it and fade back to what the light showed before. |
-| **Sunrise preview** (button) | The whole sunrise in one minute, a five-second hold, then the light fades back. Use it to check that the setup works. |
-| **Sunrise duration** (number) | Minutes, 1–60. Default 15. Used by the switch, and by the action when it's given no duration. |
+| **Sunrise preview** (button) | The whole sunrise in 30 seconds, a five-second hold, then the light fades back. Use it to check that the setup works. |
+| **Sunrise duration** (number) | Seconds, 30–3600. Default 900, which is 15 minutes. Used by the switch, and by the action when it's given no duration. |
 | **Sunrise peak brightness** (number) | Percent of the maximum brightness at the end of a sunrise, 1–100. Default 80. |
 | **Sunrise progress** (sensor) | Percent while running. |
 | **Last sunrise** (diagnostic sensor) | How the last sunrise ended: completed, stopped, interrupted or error. Errors are logged. |

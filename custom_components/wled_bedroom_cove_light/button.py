@@ -27,7 +27,7 @@ async def async_setup_entry(
 
 
 class PreviewButton(CoveLightEntity, ButtonEntity):
-    """Plays the whole sunrise in a minute, holds the end for a few seconds, then fades back."""
+    """Plays the whole sunrise in 30 seconds, holds the end for a few seconds, then fades back."""
 
     @override
     async def async_press(self) -> None:

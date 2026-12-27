@@ -35,8 +35,8 @@ from .const import (
     CONF_CALIBRATION,
     CONF_LUX,
     DEFAULT_CALIBRATION,
-    DEFAULT_SUNRISE_MINUTES,
     DEFAULT_SUNRISE_PEAK_PCT,
+    DEFAULT_SUNRISE_S,
     DOMAIN,
     ISSUE_STREAM_BLOCKED,
     WLED_DOMAIN,
@@ -103,7 +103,7 @@ class Settings:
 
     maximum_pct: float = 100.0  # drive that no color channel goes above
     turn_on_pct: float = 100.0  # brightness when the light is just turned on
-    sunrise_minutes: float = DEFAULT_SUNRISE_MINUTES  # of one started without its own
+    sunrise_s: float = DEFAULT_SUNRISE_S  # of one started without its own
     sunrise_peak_pct: float = DEFAULT_SUNRISE_PEAK_PCT  # of the maximum
 
 

@@ -35,7 +35,7 @@ class SunriseSwitch(CoveLightEntity, SwitchEntity):
     async def async_turn_on(self, **kwargs: Any) -> None:
         if not self.coordinator.sunrise_running:
             await self.coordinator.async_start_sunrise(
-                self.coordinator.settings.sunrise_minutes * 60
+                self.coordinator.settings.sunrise_s
             )
 
     @override
@@ -46,7 +46,7 @@ class SunriseSwitch(CoveLightEntity, SwitchEntity):
         self, duration: float | None = None, peak: float | None = None
     ) -> None:
         """Handle the start_sunrise action: minutes and percent, defaulting to the light's settings."""
-        minutes = (
-            self.coordinator.settings.sunrise_minutes if duration is None else duration
+        duration_s = (
+            self.coordinator.settings.sunrise_s if duration is None else duration * 60
         )
-        await self.coordinator.async_start_sunrise(minutes * 60, peak)
+        await self.coordinator.async_start_sunrise(duration_s, peak)
